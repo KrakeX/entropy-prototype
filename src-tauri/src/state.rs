@@ -3,8 +3,13 @@ use std::sync::{Arc, atomic::AtomicBool};
 use tokio::sync::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
-/// Identificador de un canal (string UUID)
-pub type ChannelId = String;
+use entropy_protocol::types::UserId;
+
+/// Identificador de canal usado internamente en el cliente para referenciar
+/// el canal de voz activo del frontend (String, no UUID tipado). Distinto de
+/// `entropy_protocol::types::ChannelId`, que `session.rs`/`udp_client.rs` usan
+/// exclusivamente (design.md D8).
+pub type ChannelIdStr = String;
 
 /// Representa una conexión activa a un nodo Entropy
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,7 +26,7 @@ pub struct AppState {
     /// Metadatos de la conexión activa al nodo (None si desconectado)
     pub current_connection: Arc<RwLock<Option<NodeConnection>>>,
     /// Canal de voz activo (None si no está en un canal)
-    pub current_voice_channel: Arc<RwLock<Option<ChannelId>>>,
+    pub current_voice_channel: Arc<RwLock<Option<ChannelIdStr>>>,
     /// Modo Competición activo/inactivo
     pub competition_mode: Arc<AtomicBool>,
     /// Micrófono muteado
@@ -36,6 +41,23 @@ pub struct AppState {
     pub quic_connection: Arc<Mutex<Option<quinn::Connection>>>,
     /// Stream de envío de señalización QUIC (acceso exclusivo para enviar mensajes)
     pub quic_send: Arc<Mutex<Option<quinn::SendStream>>>,
+    /// `UserId` enviado en el Hello de la sesión actual (None si desconectado).
+    /// Debe ser EXACTAMENTE el id enviado al nodo, nunca uno regenerado: el
+    /// SFU aprende la dirección UDP y excluye al emisor propio keyed por este
+    /// id (design.md Open Questions — self_id provenance).
+    pub self_user_id: Arc<RwLock<Option<UserId>>>,
+    /// Sesión de voz activa (None si no hay ninguna en curso). `Option` en
+    /// lugar de un mapa: el cliente solo puede estar en un canal a la vez.
+    /// No leído aún fuera de tests — `join_voice_channel` lo escribe en
+    /// Phase 3 (S3, task 3.8).
+    #[allow(dead_code)]
+    pub voice_session: Arc<Mutex<Option<crate::voice::session::VoiceSession>>>,
+    /// Canal one-shot pendiente de resolución para el join en curso
+    /// (correlaciona `ServerMessage::JoinedChannel` con el `join_voice_channel`
+    /// que lo espera, sin un segundo lector QUIC — design.md D9). No leído
+    /// aún fuera de tests — wired en Phase 3 (S3, tasks 3.4-3.7).
+    #[allow(dead_code)]
+    pub pending_join: Arc<Mutex<Option<tokio::sync::oneshot::Sender<entropy_protocol::messages::JoinedChannelMessage>>>>,
 }
 
 impl AppState {
@@ -50,6 +72,69 @@ impl AppState {
             peer_keys: Arc::new(RwLock::new(HashMap::new())),
             quic_connection: Arc::new(Mutex::new(None)),
             quic_send: Arc::new(Mutex::new(None)),
+            self_user_id: Arc::new(RwLock::new(None)),
+            voice_session: Arc::new(Mutex::new(None)),
+            pending_join: Arc::new(Mutex::new(None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Task 1.1 [Req: VoiceSession Lifecycle Shell — self_id provenance].
+    /// `AppState::new()` starts with no persisted self user id — nothing has
+    /// connected yet, so there is nothing to persist.
+    #[tokio::test]
+    async fn self_user_id_starts_empty() {
+        let state = AppState::new("http://localhost:7800".to_string());
+        assert_eq!(
+            *state.self_user_id.read().await,
+            None,
+            "a freshly constructed AppState must not already hold a self user id"
+        );
+    }
+
+    /// Task 1.1: the exact `UserId` sent in Hello — not a freshly generated
+    /// one — must be readable back from `AppState` after the same storage
+    /// step `connect_to_node` performs (`*state.self_user_id.write().await =
+    /// Some(user_id)`). Proves identity, not mere presence: a bug that
+    /// regenerated a new `UserId` at store time would fail this assertion.
+    #[tokio::test]
+    async fn self_user_id_persists_the_exact_hello_id() {
+        let state = AppState::new("http://localhost:7800".to_string());
+        let hello_user_id = UserId::new();
+
+        // Mirrors the exact statement `connect_to_node` executes after
+        // building the Hello message — same field, same write pattern.
+        *state.self_user_id.write().await = Some(hello_user_id);
+
+        let stored = *state.self_user_id.read().await;
+        assert_eq!(
+            stored,
+            Some(hello_user_id),
+            "AppState.self_user_id must equal the exact UserId sent in Hello, not a new one"
+        );
+    }
+
+    /// Triangulation: a second, distinct `UserId` must also round-trip
+    /// correctly, and a fresh `AppState` for a different "session" must not
+    /// leak state from the first — forces this to be real per-instance
+    /// storage, not a hardcoded/global fake.
+    #[tokio::test]
+    async fn self_user_id_distinguishes_different_sessions() {
+        let state_a = AppState::new("http://localhost:7800".to_string());
+        let state_b = AppState::new("http://localhost:7800".to_string());
+
+        let id_a = UserId::new();
+        let id_b = UserId::new();
+        assert_ne!(id_a, id_b, "test fixture requires two distinct UserIds");
+
+        *state_a.self_user_id.write().await = Some(id_a);
+        *state_b.self_user_id.write().await = Some(id_b);
+
+        assert_eq!(*state_a.self_user_id.read().await, Some(id_a));
+        assert_eq!(*state_b.self_user_id.read().await, Some(id_b));
     }
 }

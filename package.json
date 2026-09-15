@@ -1,5 +1,5 @@
 {
-  "name": "entropy-prototype",
+  "name": "entropy-desktop-app",
   "private": true,
   "version": "0.0.0",
   "author": "Pablo Durán Celis <duran.pablo.c@gmail.com>",
@@ -7,13 +7,15 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.0.0",
     "@tauri-apps/cli": "^2",
     "svelte": "^5.55.1",
-    "vite": "^8.0.4"
+    "vite": "^8.0.4",
+    "vitest": "^4.1.10"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.10.1"

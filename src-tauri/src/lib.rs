@@ -3,6 +3,8 @@ mod config;
 mod crypto;
 mod signaling;
 mod state;
+#[cfg(test)]
+mod test_support;
 mod voice;
 
 use commands::{audio, channels, connection, servers, settings};

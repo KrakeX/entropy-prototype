@@ -1,9 +1,21 @@
 <script>
+  import { voiceJoin, joinVoiceChannelByName } from '../../stores/voiceJoin.svelte.js';
+
   let { vc } = $props();
+
+  // design.md D8's typed-name path (G2): the channel's displayed name IS
+  // the typed name — join_voice_channel derives the ChannelId from it on
+  // the backend, so two clients showing the same name land in the same
+  // channel with no directory/coordination.
+  let isThisChannel = $derived(voiceJoin.channelName === vc.name);
 </script>
 
 <div class="voice-channel">
-  <button class="channel-item voice-channel-btn">
+  <button
+    class="channel-item voice-channel-btn"
+    on:click={() => joinVoiceChannelByName(vc.name)}
+    disabled={isThisChannel && voiceJoin.status === 'joining'}
+  >
     <div class="channel-item-left">
       <span class="material-symbols-outlined" style="font-size:16px">volume_up</span>
       <span class="channel-name">{vc.name}</span>
@@ -12,6 +24,11 @@
       <span class="material-symbols-outlined voice-add-icon">person_add</span>
     {/if}
   </button>
+  {#if isThisChannel && voiceJoin.status === 'joining'}
+    <div class="voice-join-status">Uniendo…</div>
+  {:else if isThisChannel && voiceJoin.status === 'error'}
+    <div class="voice-join-status voice-join-status-error">{voiceJoin.error}</div>
+  {/if}
   {#if vc.users.length > 0}
     <div class="voice-users">
       {#each vc.users as u}
@@ -35,6 +52,12 @@
   .voice-channel-btn { }
   .voice-add-icon { font-size: 16px; opacity: 0; }
   .voice-channel-btn:hover :global(.voice-add-icon) { opacity: 1; }
+  .voice-join-status {
+    padding: 2px 12px 6px 44px;
+    font-family: var(--font-label); font-size: 10px;
+    color: var(--on-surface-variant); opacity: 0.7;
+  }
+  .voice-join-status-error { color: var(--error); opacity: 1; }
   .voice-users { margin-left: 36px; margin-top: 4px; display: flex; flex-direction: column; gap: 8px; }
   .voice-user { display: flex; align-items: center; justify-content: space-between; padding-right: 8px; }
   .voice-user-left { display: flex; align-items: center; gap: 8px; }

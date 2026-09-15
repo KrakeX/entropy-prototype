@@ -1,5 +1,16 @@
 <script>
   import { app, goBack, toggleCompetition } from '../stores/app.svelte.js';
+  import { connection, reconnect, start } from '../stores/connection.svelte.js';
+
+  const statusLabel = {
+    connecting: 'Conectando',
+    connected: 'Conectado',
+    reconnecting: 'Reconectando',
+    disconnected: 'Desconectado',
+    offline: 'Sin conexión',
+  };
+
+  start();
 </script>
 
 <nav class="topbar" class:competition-topbar={app.competitionMode}>
@@ -42,9 +53,16 @@
       <span class="toggle-label">{app.competitionMode ? 'MODO COMPETICIÓN' : 'Normal'}</span>
       <span class="material-symbols-outlined toggle-icon">{app.competitionMode ? 'toggle_on' : 'toggle_off'}</span>
     </div>
-    <button class="icon-btn">
-      <span class="material-symbols-outlined">settings</span>
-    </button>
+    <div class="connection-indicator connection-{connection.status}">
+      <span class="connection-dot"></span>
+      <span class="connection-label">{statusLabel[connection.status]}</span>
+    </div>
+    {#if connection.status === 'reconnecting' || connection.status === 'disconnected' || connection.status === 'offline'}
+      <button class="reconnect-btn" on:click={reconnect}>
+        <span class="material-symbols-outlined" style="font-size:14px">refresh</span>
+        Reconectar
+      </button>
+    {/if}
   </div>
 </nav>
 
@@ -113,6 +131,36 @@
   .toggle-active { background: rgba(255,180,171,0.1); color: var(--error); }
   .toggle-icon { font-size: 26px; color: var(--primary); }
   .toggle-active .toggle-icon { color: var(--error); }
+
+  .connection-indicator {
+    display: flex; align-items: center; gap: 6px;
+    padding: 4px 10px; background: var(--surface-high);
+    font-family: var(--font-label); font-size: 9px;
+    text-transform: uppercase; letter-spacing: 0.1em;
+    color: var(--on-surface-variant);
+  }
+  .connection-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--outline);
+  }
+  .connection-connecting .connection-dot { background: var(--secondary); animation: pulse 1.2s infinite; }
+  .connection-connected .connection-dot { background: var(--primary); }
+  .connection-reconnecting .connection-dot { background: var(--tertiary-container); animation: pulse 0.8s infinite; }
+  .connection-disconnected .connection-dot { background: var(--error); }
+  .connection-offline .connection-dot { background: var(--outline); }
+  .connection-connected .connection-label { color: var(--primary); }
+  .connection-reconnecting .connection-label,
+  .connection-disconnected .connection-label,
+  .connection-offline .connection-label { color: var(--error); }
+
+  .reconnect-btn {
+    display: flex; align-items: center; gap: 4px;
+    padding: 4px 10px; background: none; border: 1px solid var(--error);
+    color: var(--error); cursor: pointer; transition: background 0.15s;
+    font-family: var(--font-label); font-size: 9px;
+    text-transform: uppercase; letter-spacing: 0.1em;
+  }
+  .reconnect-btn:hover { background: rgba(255,180,171,0.1); }
 
   /* icon-btn viene de app.css como global */
   :global(.icon-btn) {

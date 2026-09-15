@@ -15,6 +15,9 @@
   import ChannelSidebar from './features/channels/ChannelSidebar.svelte';
   import ChatView from './features/channels/ChatView.svelte';
   import VoiceGrid from './features/competition/VoiceGrid.svelte';
+
+  // Settings shell (overlay, mounted regardless of currentView)
+  import SettingsModal from './features/settings/SettingsModal.svelte';
 </script>
 
 <!-- Top Navigation Bar -->
@@ -52,6 +55,8 @@
   {/if}
 
 </div>
+
+<SettingsModal />
 
 <style>
   /* ── App Shell ────────────────────────────────────── */

@@ -7,6 +7,8 @@ export const app = $state({
   addServerPanel: false,    // en welcome, mostrar panel add server
   selectedChannel: { id: 't1', name: 'general', type: 'text' },
   addServerTab: 'public',
+  memberPanelOpen: true,
+  settingsOpen: false,
 });
 
 export function enterServer(server) {
@@ -23,4 +25,16 @@ export function goBack() {
 
 export function toggleCompetition() {
   app.competitionMode = !app.competitionMode;
+}
+
+export function toggleMemberPanel() {
+  app.memberPanelOpen = !app.memberPanelOpen;
+}
+
+export function openSettings() {
+  app.settingsOpen = true;
+}
+
+export function closeSettings() {
+  app.settingsOpen = false;
 }

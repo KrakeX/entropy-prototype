@@ -29,3 +29,6 @@ Thumbs.db
 # Claude
 .claude/
 CLAUDE.md
+
+# CodeGraph
+.codegraph/

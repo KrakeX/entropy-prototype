@@ -25,11 +25,12 @@ tokio = { version = "1", features = ["full"] }
 quinn = { version = "0.11", features = ["rustls"] }
 rustls = { version = "0.23", features = ["ring"] }
 cpal = "0.15"
-# audiopus = "0.2"  # TODO: add audiopus when libopus/autoconf is available on the build system
+ringbuf = "0.4"  # wait-free SPSC sample ring, no waker (design.md D2). Named fallback: rtrb = "0.3".
+opus-rs = "=0.1.33"  # pure-Rust Opus; crates.io name is `opus-rs`, Rust path is `opus_rs` (see docs.rs)
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 aes-gcm = "0.10"
 rand = "0.8"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -37,7 +38,17 @@ dashmap = "6"
 anyhow = "1"
 thiserror = "2"
 reqwest = { version = "0.12", features = ["json"] }
-entropy-protocol = { path = "../../entropy-node-server/crates/entropy-protocol" }
+entropy-protocol = { path = "../../entropy-server-nodes/crates/entropy-protocol" }
+
+[dev-dependencies]
+# Test-only local QUIC "fake node" harness (tasks 3.4-3.8): mirrors
+# entropy-node's quic_server.rs self-signed cert setup so quic_client.rs's
+# NoVerifier accepts it. `tauri`'s "test" feature unlocks `tauri::test::
+# mock_app()`/`mock_builder()`, needed because `connect_to_node` now takes
+# a generic `AppHandle<R>` (design.md D9) that must be testable without a
+# real webview.
+rcgen = "0.13"
+tauri = { version = "2", features = ["test"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

@@ -17,3 +17,14 @@ export async function invoke(command, args = {}, fallback = null) {
   const { invoke: tauriInvoke } = await import('@tauri-apps/api/core');
   return tauriInvoke(command, args);
 }
+
+/**
+ * Seam único para el estado de conexión: hoy simulado (mock), en el futuro
+ * invocará un comando real de Tauri. Solo este punto debe reemplazarse
+ * cuando exista transporte real — `connection.svelte.js` y la UI nunca
+ * originan el estado directamente.
+ * @returns {Promise<{status: string, source: string}>}
+ */
+export async function connectionStatus() {
+  return invoke('connection_status', {}, { status: 'connected', source: 'mock' });
+}

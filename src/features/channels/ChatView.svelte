@@ -1,7 +1,8 @@
 <script>
-  import { app } from '../../stores/app.svelte.js';
+  import { app, toggleMemberPanel } from '../../stores/app.svelte.js';
   import MessageList from './MessageList.svelte';
   import ChatInput from './ChatInput.svelte';
+  import MemberList from './MemberList.svelte';
 </script>
 
 <!-- Channel Header -->
@@ -14,7 +15,9 @@
   <div class="channel-header-right">
     <button class="icon-btn"><span class="material-symbols-outlined">notifications</span></button>
     <button class="icon-btn"><span class="material-symbols-outlined">push_pin</span></button>
-    <button class="icon-btn"><span class="material-symbols-outlined">group</span></button>
+    <button class="icon-btn" class:icon-btn-active={app.memberPanelOpen} on:click={toggleMemberPanel}>
+      <span class="material-symbols-outlined">group</span>
+    </button>
     <div class="search-wrap">
       <span class="material-symbols-outlined search-icon">search</span>
       <input class="search-input" type="text" placeholder="Buscar..." />
@@ -22,8 +25,15 @@
   </div>
 </div>
 
-<MessageList />
-<ChatInput />
+<div class="chat-body">
+  <div class="chat-main">
+    <MessageList />
+    <ChatInput />
+  </div>
+  {#if app.memberPanelOpen}
+    <MemberList />
+  {/if}
+</div>
 
 <style>
   .channel-header {
@@ -45,4 +55,9 @@
   }
   .search-input::placeholder { color: var(--on-surface-variant); opacity: 0.4; }
   .search-input:focus { box-shadow: 0 0 0 1px var(--primary); }
+
+  .icon-btn-active { background: var(--surface-highest); color: var(--primary-container); }
+
+  .chat-body { flex: 1; display: flex; overflow: hidden; min-height: 0; }
+  .chat-main { flex: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
 </style>

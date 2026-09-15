@@ -1,7 +1,14 @@
 <script>
-  import { app } from '../../stores/app.svelte.js';
+  import { app, openSettings } from '../../stores/app.svelte.js';
   import { textChannels, voiceChannels } from '../../data/mock.js';
+  import { listenForVoiceJoinedEvent } from '../../stores/voiceJoin.svelte.js';
   import VoiceChannel from './VoiceChannel.svelte';
+
+  // design.md D9: reflects a join confirmed by the node (`voice://joined`,
+  // emitted from connection.rs's existing recv loop) even when this tab did
+  // not originate the invocation. No-op outside Tauri or if already
+  // subscribed (see voiceJoin.svelte.js).
+  listenForVoiceJoinedEvent();
 </script>
 
 <aside class="sidebar" class:sidebar-competition={app.competitionMode}>
@@ -62,7 +69,7 @@
     <div class="user-controls-sm">
       <button class="icon-btn" class:icon-btn-competition={app.competitionMode}><span class="material-symbols-outlined">mic</span></button>
       <button class="icon-btn" class:icon-btn-competition={app.competitionMode}><span class="material-symbols-outlined">volume_up</span></button>
-      <button class="icon-btn" class:icon-btn-competition={app.competitionMode}><span class="material-symbols-outlined">settings</span></button>
+      <button class="icon-btn" class:icon-btn-competition={app.competitionMode} on:click={openSettings}><span class="material-symbols-outlined">settings</span></button>
     </div>
   </div>
 </aside>
