@@ -57,7 +57,12 @@ pub struct ServerDetails {
 pub async fn fetch_server_list(
     state: State<'_, AppState>,
 ) -> Result<Vec<ServerInfo>, String> {
-    let url = format!("{}/servers", state.bff_url);
+    // Mismo BFF con el que se inició sesión; si no hay sesión, el configurado.
+    let bff_url = match state.auth.read().await.as_ref() {
+        Some(session) => session.bff_url.clone(),
+        None => state.bff_url.clone(),
+    };
+    let url = format!("{bff_url}/servers");
     tracing::info!("Fetching server list from BFF: {}", url);
 
     let response = reqwest::get(&url)
