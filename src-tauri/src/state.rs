@@ -1,9 +1,11 @@
-use std::collections::HashMap;
 use std::sync::{Arc, atomic::AtomicBool};
 use tokio::sync::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+use entropy_protocol::e2e::E2eChannel;
 use entropy_protocol::types::UserId;
+
+use crate::commands::auth::AuthSession;
 
 /// Identificador de canal usado internamente en el cliente para referenciar
 /// el canal de voz activo del frontend (String, no UUID tipado). Distinto de
@@ -35,8 +37,13 @@ pub struct AppState {
     pub audio_muted: Arc<AtomicBool>,
     /// URL del BFF (Backend For Frontend) para API REST
     pub bff_url: String,
-    /// Claves compartidas por peer: peer_id -> shared_secret (X25519)
-    pub peer_keys: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    /// Sesión autenticada contra el BFF (None si no hay login). `connect_to_node`
+    /// la exige: el token va en `Hello`.
+    pub auth: Arc<RwLock<Option<AuthSession>>>,
+    /// Estado de cifrado E2E del canal de voz activo (None fuera de un canal).
+    /// `std::sync::Mutex` porque lo usan las tareas de audio en el camino caliente:
+    /// se toma, se cifra/descifra un frame y se suelta, sin `.await` entremedio.
+    pub e2e: Arc<std::sync::Mutex<Option<E2eChannel>>>,
     /// Objeto de conexión QUIC activo (None si desconectado)
     pub quic_connection: Arc<Mutex<Option<quinn::Connection>>>,
     /// Stream de envío de señalización QUIC (acceso exclusivo para enviar mensajes)
@@ -69,7 +76,8 @@ impl AppState {
             mic_muted: Arc::new(AtomicBool::new(false)),
             audio_muted: Arc::new(AtomicBool::new(false)),
             bff_url,
-            peer_keys: Arc::new(RwLock::new(HashMap::new())),
+            auth: Arc::new(RwLock::new(None)),
+            e2e: Arc::new(std::sync::Mutex::new(None)),
             quic_connection: Arc::new(Mutex::new(None)),
             quic_send: Arc::new(Mutex::new(None)),
             self_user_id: Arc::new(RwLock::new(None)),

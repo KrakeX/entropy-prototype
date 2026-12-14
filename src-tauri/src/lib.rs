@@ -7,7 +7,7 @@ mod state;
 mod test_support;
 mod voice;
 
-use commands::{audio, channels, connection, servers, settings};
+use commands::{audio, auth, channels, connection, servers, settings};
 use state::AppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -16,6 +16,11 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .manage(AppState::new("http://localhost:7800".to_string()))
         .invoke_handler(tauri::generate_handler![
+            // Account
+            auth::register,
+            auth::login,
+            auth::logout,
+            auth::get_session,
             // Connection
             connection::connect_to_node,
             connection::disconnect,

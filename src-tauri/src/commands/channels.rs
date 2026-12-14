@@ -3,9 +3,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use entropy_protocol::messages::{ClientMessage, JoinChannelMessage, JoinedChannelMessage};
+use entropy_protocol::e2e::E2eChannel;
+use entropy_protocol::messages::{ClientMessage, JoinChannelMessage, JoinedChannelMessage, LeaveChannelMessage};
 use entropy_protocol::types::ChannelType;
 
+use crate::commands::connection::send_all;
+use crate::crypto::e2e_client::offers_for;
 use crate::signaling::quic_client;
 use crate::state::AppState;
 use crate::voice::session::{merge_known_senders, VoiceSession};
@@ -67,6 +70,36 @@ pub async fn join_voice_channel(
         Err(_) => crate::voice::naming::channel_id_from_name(&channel_id),
     };
 
+    // Estado E2E del canal ANTES de enviar JoinChannel: si otro usuario entra justo
+    // después y nos manda su oferta, el despachador ya debe poder responderla.
+    let auth = state
+        .auth
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Inicia sesión antes de unirte a un canal".to_string())?;
+    *state.e2e.lock().unwrap() = Some(E2eChannel::new(
+        auth.identity.clone(),
+        auth.user_id,
+        cid,
+        auth.bff_key,
+    ));
+
+    let result = join_inner(&state, cid, channel_id, &auth.token).await;
+    if result.is_err() {
+        // Un join fallido no debe dejar claves de un canal en el que no estamos.
+        *state.e2e.lock().unwrap() = None;
+    }
+    result
+}
+
+/// Resto del join, separado para poder limpiar el estado E2E si algo falla.
+async fn join_inner(
+    state: &State<'_, AppState>,
+    cid: entropy_protocol::types::ChannelId,
+    channel_id: String,
+    my_token: &str,
+) -> Result<ChannelInfo, String> {
     // Install the pending_join sender BEFORE writing JoinChannel — the
     // recv loop could in principle dispatch the reply before this async fn
     // resumes from the QUIC write, so the waiter must already be in place.
@@ -110,11 +143,27 @@ pub async fn join_voice_channel(
         (conn.ip.clone(), conn.port_udp)
     };
 
+    // Intercambio de claves: ofertas a quienes ya estaban en el canal. Sus
+    // respuestas (Answer + SenderKey) las procesa el despachador de connection.rs.
+    let peers: Vec<_> = joined.existing_participants.iter().map(|p| p.user_id).collect();
+    let offers = offers_for(cid, my_token, &peers);
+    send_all(&state.quic_send, &offers)
+        .await
+        .map_err(|e| format!("error enviando ofertas de cifrado: {e}"))?;
+
     // D5 ordering: start() completes fully BEFORE the voice_session mutex
     // is ever touched.
-    let session = VoiceSession::start(&node_ip, port_udp, cid, self_id)
-        .await
-        .map_err(|e| format!("no se pudo iniciar la sesión de voz: {e}"))?;
+    let session = VoiceSession::start(
+        &node_ip,
+        port_udp,
+        cid,
+        self_id,
+        state.e2e.clone(),
+        state.mic_muted.clone(),
+        state.audio_muted.clone(),
+    )
+    .await
+    .map_err(|e| format!("no se pudo iniciar la sesión de voz: {e}"))?;
 
     // Task 3.6: seed the mixer's known-sender set from the participants the
     // node reports were already in the channel. Clones just the
@@ -153,12 +202,31 @@ pub async fn join_voice_channel(
     })
 }
 
-/// Abandona el canal de voz actual y libera los recursos de audio.
+/// Abandona el canal de voz actual: avisa al nodo (los demás rotan sus claves),
+/// detiene el audio y borra las claves E2E del canal.
 #[tauri::command]
 pub async fn leave_voice_channel(state: State<'_, AppState>) -> Result<(), String> {
     tracing::info!("Leaving voice channel");
-    let _ = &state;
-    Err("not implemented".to_string())
+    let channel_id = state.e2e.lock().unwrap().as_ref().map(|c| c.channel_id());
+
+    if let Some(cid) = channel_id {
+        let leave = ClientMessage::LeaveChannel(LeaveChannelMessage { channel_id: cid });
+        if let Err(e) = send_all(&state.quic_send, &[leave]).await {
+            tracing::warn!(error = %e, "no se pudo avisar la salida al nodo");
+        }
+    }
+
+    // Primero cortar el audio, después olvidar las claves.
+    let session = state.voice_session.lock().await.take();
+    if let Some(session) = session {
+        session
+            .stop()
+            .await
+            .map_err(|e| format!("error deteniendo la sesión de voz: {e}"))?;
+    }
+    *state.e2e.lock().unwrap() = None;
+    *state.current_voice_channel.write().await = None;
+    Ok(())
 }
 
 /// Envía un mensaje de texto al canal especificado a través de la conexión QUIC.

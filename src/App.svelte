@@ -2,6 +2,7 @@
   import './app.css';
 
   import { app } from './stores/app.svelte.js';
+  import { session, loadSession } from './stores/session.svelte.js';
 
   import TopNav from './components/TopNav.svelte';
   import CompetitionBanner from './components/CompetitionBanner.svelte';
@@ -10,6 +11,7 @@
   import ServerListSidebar from './features/servers/ServerListSidebar.svelte';
   import WelcomePanel from './features/welcome/WelcomePanel.svelte';
   import AddServerPanel from './features/servers/AddServerPanel.svelte';
+  import LoginPanel from './features/welcome/LoginPanel.svelte';
 
   // Channel view
   import ChannelSidebar from './features/channels/ChannelSidebar.svelte';
@@ -18,6 +20,9 @@
 
   // Settings shell (overlay, mounted regardless of currentView)
   import SettingsModal from './features/settings/SettingsModal.svelte';
+
+  // Sesión: sin login no se puede conectar a un nodo (el token va en Hello).
+  loadSession();
 </script>
 
 <!-- Top Navigation Bar -->
@@ -31,8 +36,14 @@
 <!-- Main App Shell -->
 <div class="app-shell" class:has-banner={app.competitionMode}>
 
+  <!-- ── LOGIN ── -->
+  {#if !session.user}
+    <main class="main-content">
+      <LoginPanel />
+    </main>
+
   <!-- ── WELCOME VIEW ── -->
-  {#if app.currentView === 'welcome'}
+  {:else if app.currentView === 'welcome'}
     <ServerListSidebar />
     <main class="main-content">
       {#if app.addServerPanel}

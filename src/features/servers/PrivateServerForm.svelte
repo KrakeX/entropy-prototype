@@ -83,7 +83,7 @@
   </button>
   <div class="form-footer">
     <div class="form-footer-badges">
-      <div class="footer-badge"><div class="footer-dot"></div><span>RSA-4096 Active</span></div>
+      <div class="footer-badge"><div class="footer-dot"></div><span>X25519</span></div>
       <div class="footer-badge"><div class="footer-dot"></div><span>AES-256-GCM</span></div>
     </div>
     <span class="footer-version">V.2.4.0-STABLE</span>

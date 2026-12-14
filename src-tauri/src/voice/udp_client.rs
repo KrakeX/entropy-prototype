@@ -1,15 +1,23 @@
 //! Envío y recepción de paquetes UDP de voz al nodo SFU (Selective Forwarding
 //! Unit). Framing real, definido en `entropy_protocol::voice` (nunca
 //! reimplementado aquí a mano): `[header_len: u32 BE][bincode(VoiceHeader)]
-//! [payload Opus en claro]`.
+//! [payload]`. El payload de voz va SIEMPRE cifrado E2E
+//! (`entropy_protocol::e2e`); solo los paquetes de silencio/keepalive viajan
+//! vacíos.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use entropy_protocol::e2e::E2eChannel;
 use entropy_protocol::types::{ChannelId, UserId};
 use entropy_protocol::voice::{VoiceFlags, VoiceHeader, VoicePacket, VoicePacketError};
+use ringbuf::traits::{Consumer, Observer, Producer};
 use tokio::sync::mpsc;
 
+use crate::voice::codec::{VoiceDecoder, FRAME_SAMPLES};
+use crate::voice::mixer::mix_frames;
 use crate::voice::session::keepalive_due;
 
 /// Keepalive interval (design.md D4): sits inside the proposal's 15-25s
@@ -35,6 +43,94 @@ pub fn pack(header: &VoiceHeader, payload: &[u8]) -> Vec<u8> {
 pub fn unpack(buf: &[u8]) -> Result<(VoiceHeader, Vec<u8>), VoicePacketError> {
     let packet = VoicePacket::from_bytes(buf)?;
     Ok((packet.header, packet.payload))
+}
+
+/// Audio que la tarea de envío toma del micrófono (`None` en las pruebas de red).
+pub struct SendAudio {
+    /// Lado consumidor del anillo de captura (lo llena el hilo de cpal).
+    pub capture: ringbuf::HeapCons<f32>,
+    pub encoder: crate::voice::codec::VoiceEncoder,
+    /// Estado E2E del canal: sin él no se envía audio (nunca en claro).
+    pub e2e: Arc<StdMutex<Option<E2eChannel>>>,
+    pub mic_muted: Arc<AtomicBool>,
+}
+
+/// Audio que la tarea de recepción entrega a los parlantes (`None` en las pruebas de red).
+pub struct RecvAudio {
+    /// Lado productor del anillo de reproducción (lo vacía el hilo de cpal).
+    pub playback: ringbuf::HeapProd<f32>,
+    pub e2e: Arc<StdMutex<Option<E2eChannel>>>,
+    /// "Deafen": se sigue recibiendo y descifrando, pero no se reproduce.
+    pub deafened: Arc<AtomicBool>,
+}
+
+/// Frames en espera por emisor antes de descartar los más viejos (buffer mínimo
+/// contra el jitter: 5 × 20 ms = 100 ms).
+const MAX_QUEUED_FRAMES_PER_SENDER: usize = 5;
+
+/// Cifra un frame Opus propio y arma el paquete UDP.
+///
+/// Devuelve `None` si todavía no hay estado E2E (aún no hay canal o se está
+/// saliendo): en ese caso el audio NO se envía. Entropy nunca manda voz en claro.
+pub fn seal_frame(
+    e2e: &StdMutex<Option<E2eChannel>>,
+    channel_id: ChannelId,
+    self_id: UserId,
+    sequence: u32,
+    opus: &[u8],
+) -> Option<Vec<u8>> {
+    let header = VoiceHeader {
+        version: 1,
+        flags: VoiceFlags::empty().with_encrypted(),
+        sequence,
+        timestamp_ms: sequence.wrapping_mul(20),
+        channel_id,
+        sender_id: self_id,
+    };
+    let guard = e2e.lock().unwrap();
+    let channel = guard.as_ref()?;
+    match channel.seal(&header, opus) {
+        Ok(sealed) => Some(pack(&header, &sealed)),
+        Err(e) => {
+            tracing::warn!(error = %e, "no se pudo cifrar el frame de voz");
+            None
+        }
+    }
+}
+
+/// Resultado de procesar un paquete recibido.
+#[derive(Debug, PartialEq)]
+pub enum Incoming {
+    /// Frame Opus descifrado de `sender`.
+    Frame { sender: UserId, opus: Vec<u8> },
+    /// Paquete descartado, con el motivo (para logs y pruebas).
+    Dropped(&'static str),
+}
+
+/// Valida y descifra un paquete recibido. Descarta: malformados, propios,
+/// silencios, audio en claro (rechazado por política) y los que no se pueden
+/// descifrar (sin clave del emisor o alterados).
+pub fn open_packet(e2e: &StdMutex<Option<E2eChannel>>, buf: &[u8], self_id: UserId) -> Incoming {
+    let Ok((header, payload)) = unpack(buf) else {
+        return Incoming::Dropped("malformado");
+    };
+    if header.sender_id == self_id {
+        return Incoming::Dropped("propio");
+    }
+    if header.flags.is_silence() {
+        return Incoming::Dropped("silencio");
+    }
+    if !header.flags.is_encrypted() {
+        return Incoming::Dropped("audio sin cifrar");
+    }
+    let guard = e2e.lock().unwrap();
+    let Some(channel) = guard.as_ref() else {
+        return Incoming::Dropped("sin estado E2E");
+    };
+    match channel.open(&header, &payload) {
+        Ok(opus) => Incoming::Frame { sender: header.sender_id, opus },
+        Err(_) => Incoming::Dropped("no se pudo descifrar"),
+    }
 }
 
 /// Builds and sends one header-only, empty-payload, `is_silence()` packet
@@ -75,13 +171,13 @@ async fn send_silence_packet(
 /// `keepalive_interval` tick gated on `keepalive_due` (task 3.1/3.3), and
 /// shutdown. `last_sent_at` tracks the most recent voice packet send so an
 /// actively-talking session never emits a redundant keepalive.
-#[allow(dead_code)]
 pub async fn run_send_task(
     socket: Arc<tokio::net::UdpSocket>,
     channel_id: ChannelId,
     self_id: UserId,
     keepalive_interval_duration: Duration,
     mut shutdown_rx: mpsc::Receiver<()>,
+    mut audio: Option<SendAudio>,
 ) {
     let mut drain_interval = tokio::time::interval(Duration::from_millis(5));
     let mut keepalive_interval = tokio::time::interval(keepalive_interval_duration);
@@ -94,16 +190,35 @@ pub async fn run_send_task(
     loop {
         tokio::select! {
             _ = drain_interval.tick() => {
-                // Phase 2 (S2)/join-dispatch layer (S3) does not wire the
-                // capture ring drain in this slice (join/dispatch/keepalive
-                // scope only, per design.md's session.rs Phase-3 note) —
-                // pop whole frames from the capture ring, VoiceEncoder::
-                // encode, pack(), socket.send() remains a named fast-follow.
+                // Micrófono → Opus → cifrado → UDP, un frame de 20 ms a la vez.
+                let Some(a) = audio.as_mut() else { continue };
+                while a.capture.occupied_len() >= FRAME_SAMPLES {
+                    let mut pcm = [0.0f32; FRAME_SAMPLES];
+                    a.capture.pop_slice(&mut pcm);
+                    if a.mic_muted.load(Ordering::Relaxed) {
+                        continue; // muteado: se descarta, no se envía
+                    }
+                    let opus = match a.encoder.encode(&pcm) {
+                        Ok(bytes) => bytes.to_vec(),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "fallo al codificar un frame");
+                            continue;
+                        }
+                    };
+                    let Some(packet) = seal_frame(&a.e2e, channel_id, self_id, sequence, &opus) else {
+                        continue;
+                    };
+                    if let Err(e) = socket.send(&packet).await {
+                        tracing::warn!(error = %e, "fallo al enviar un frame de voz");
+                    }
+                    sequence = sequence.wrapping_add(1);
+                    last_sent_at = Instant::now();
+                }
             }
             _ = keepalive_interval.tick() => {
                 if keepalive_due(last_sent_at, Instant::now(), keepalive_interval_duration) {
                     send_silence_packet(&socket, channel_id, self_id, sequence).await;
-                    sequence += 1;
+                    sequence = sequence.wrapping_add(1);
                     last_sent_at = Instant::now();
                 }
             }
@@ -115,43 +230,65 @@ pub async fn run_send_task(
     }
 }
 
-/// Recv task skeleton (design.md D6): `select!`s over `recv_from`, a 20ms mix
-/// tick, and shutdown. Phase 1 (S1) shell only — per-sender `VoiceDecoder`
-/// staging and mixer flush are Phase 2/3 (S2/S3) scope. Already applies the
-/// real wire-format unpack and the self/silence drop rules (design.md D6).
-#[allow(dead_code)]
+/// Tarea de recepción: UDP → descifrado → Opus → cola por emisor; cada 20 ms
+/// mezcla un frame de cada emisor y lo entrega a los parlantes.
 pub async fn run_recv_task(
     socket: Arc<tokio::net::UdpSocket>,
     self_id: entropy_protocol::types::UserId,
     mut shutdown_rx: mpsc::Receiver<()>,
+    mut audio: Option<RecvAudio>,
 ) {
     let mut mix_interval = tokio::time::interval(std::time::Duration::from_millis(20));
     let mut buf = [0u8; entropy_protocol::constants::MAX_VOICE_PACKET_SIZE];
+    let mut decoders: HashMap<UserId, VoiceDecoder> = HashMap::new();
+    let mut queues: HashMap<UserId, VecDeque<Vec<f32>>> = HashMap::new();
 
     loop {
         tokio::select! {
             recv_result = socket.recv_from(&mut buf) => {
-                match recv_result {
-                    Ok((n, _addr)) => match unpack(&buf[..n]) {
-                        Ok((header, _payload)) => {
-                            if header.sender_id == self_id {
-                                continue;
-                            }
-                            if header.flags.is_silence() {
-                                continue;
-                            }
-                            // Phase 2 (S2): lazily create this sender's
-                            // VoiceDecoder, decode into a 960-sample scratch,
-                            // stage into the mixer's pending map (D7).
+                let n = match recv_result {
+                    Ok((n, _addr)) => n,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "udp recv error");
+                        continue;
+                    }
+                };
+                let Some(a) = audio.as_ref() else { continue };
+                let (sender, opus) = match open_packet(&a.e2e, &buf[..n], self_id) {
+                    Incoming::Frame { sender, opus } => (sender, opus),
+                    Incoming::Dropped(reason) => {
+                        tracing::trace!(reason, "paquete de voz descartado");
+                        continue;
+                    }
+                };
+                let decoder = match decoders.entry(sender) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(v) => match VoiceDecoder::new() {
+                        Ok(d) => v.insert(d),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "no se pudo crear el decoder");
+                            continue;
                         }
-                        Err(e) => tracing::warn!(error = %e, "malformed voice packet, dropping"),
                     },
-                    Err(e) => tracing::warn!(error = %e, "udp recv error"),
+                };
+                let mut pcm = [0.0f32; FRAME_SAMPLES];
+                if decoder.decode(&opus, &mut pcm).is_err() {
+                    continue;
+                }
+                let queue = queues.entry(sender).or_default();
+                queue.push_back(pcm.to_vec());
+                while queue.len() > MAX_QUEUED_FRAMES_PER_SENDER {
+                    queue.pop_front();
                 }
             }
             _ = mix_interval.tick() => {
-                // Phase 2 (S2): mix all pending frames, push into the
-                // playback ring, clear pending (D7).
+                let Some(a) = audio.as_mut() else { continue };
+                let frames: Vec<Vec<f32>> = queues.values_mut().filter_map(VecDeque::pop_front).collect();
+                if frames.is_empty() || a.deafened.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let mixed = mix_frames(&frames);
+                a.playback.push_slice(&mixed);
             }
             _ = shutdown_rx.recv() => {
                 tracing::debug!("voice recv task received shutdown signal, stopping");
@@ -352,6 +489,7 @@ mod tests {
             self_id,
             Duration::from_secs(60), // far outside this test's window — irrelevant here
             shutdown_rx,
+            None,
         ));
 
         let mut buf = [0u8; 1500];
@@ -413,6 +551,7 @@ mod tests {
             self_id,
             short_window,
             shutdown_rx,
+            None,
         ));
 
         let mut buf = [0u8; 1500];
@@ -448,5 +587,68 @@ mod tests {
             .await
             .expect("send task must shut down without hanging")
             .expect("send task must not panic");
+    }
+
+    // -----------------------------------------------------------------
+    // E2E: seal_frame / open_packet (pure, no sockets, no audio hardware).
+    // -----------------------------------------------------------------
+
+    /// Dos participantes con claves intercambiadas, como tras un join real.
+    fn paired_channels() -> (UserId, StdMutex<Option<E2eChannel>>, UserId, StdMutex<Option<E2eChannel>>, ChannelId) {
+        use entropy_protocol::auth::{sign_token, signing_key_from_secret, SessionClaims};
+        use entropy_protocol::e2e::{E2eIdentity, KeyExchangePayload};
+        let key = signing_key_from_secret("secreto-del-bff-de-pruebas-del-cliente-32").unwrap();
+        let channel = ChannelId::new();
+        let mk = || {
+            let id = UserId::new();
+            let identity = E2eIdentity::generate();
+            let token = sign_token(&key, &SessionClaims { sub: id, username: "u".into(), e2e_pk: identity.public_key_b64(), iat: 0, exp: i64::MAX });
+            (id, token, E2eChannel::new(identity, id, channel, key.verifying_key()))
+        };
+        let (a_id, a_tok, mut a) = mk();
+        let (b_id, b_tok, mut b) = mk();
+        a.accept_peer_token(b_id, &b_tok, 1).unwrap();
+        b.accept_peer_token(a_id, &a_tok, 1).unwrap();
+        let KeyExchangePayload::SenderKey { wrapped } = a.wrapped_own_key_for(b_id).unwrap() else { panic!() };
+        b.accept_sender_key(a_id, &wrapped).unwrap();
+        let KeyExchangePayload::SenderKey { wrapped } = b.wrapped_own_key_for(a_id).unwrap() else { panic!() };
+        a.accept_sender_key(b_id, &wrapped).unwrap();
+        (a_id, StdMutex::new(Some(a)), b_id, StdMutex::new(Some(b)), channel)
+    }
+
+    #[test]
+    fn sealed_frame_from_a_opens_at_b() {
+        let (a_id, a, b_id, b, channel) = paired_channels();
+        let packet = seal_frame(&a, channel, a_id, 7, b"opus-frame").expect("a tiene estado E2E");
+        let (header, payload) = unpack(&packet).unwrap();
+        assert!(header.flags.is_encrypted());
+        assert!(!payload.windows(10).any(|w| w == b"opus-frame"), "el audio no viaja en claro");
+        assert_eq!(open_packet(&b, &packet, b_id), Incoming::Frame { sender: a_id, opus: b"opus-frame".to_vec() });
+    }
+
+    #[test]
+    fn without_e2e_state_nothing_is_sent() {
+        let empty = StdMutex::new(None);
+        assert!(seal_frame(&empty, ChannelId::new(), UserId::new(), 1, b"x").is_none());
+    }
+
+    #[test]
+    fn plaintext_own_silence_and_tampered_packets_are_dropped() {
+        let (a_id, a, b_id, b, channel) = paired_channels();
+
+        let plain = pack(
+            &VoiceHeader { version: 1, flags: VoiceFlags::empty(), sequence: 1, timestamp_ms: 0, channel_id: channel, sender_id: a_id },
+            b"opus-en-claro",
+        );
+        assert_eq!(open_packet(&b, &plain, b_id), Incoming::Dropped("audio sin cifrar"));
+
+        let own = seal_frame(&b, channel, b_id, 1, b"mio").unwrap();
+        assert_eq!(open_packet(&b, &own, b_id), Incoming::Dropped("propio"));
+
+        let mut tampered = seal_frame(&a, channel, a_id, 2, b"opus").unwrap();
+        *tampered.last_mut().unwrap() ^= 0xff;
+        assert_eq!(open_packet(&b, &tampered, b_id), Incoming::Dropped("no se pudo descifrar"));
+
+        assert_eq!(open_packet(&b, b"basura", b_id), Incoming::Dropped("malformado"));
     }
 }

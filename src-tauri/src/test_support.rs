@@ -102,9 +102,41 @@ pub async fn recv_framed<T: serde::de::DeserializeOwned>(recv: &mut RecvStream) 
 /// generic `AppHandle<R>` (design.md D9) — commands stay callable directly
 /// as plain async fns, but they still need a real `State`/`AppHandle` pair,
 /// which only a (mock or real) `tauri::App` can hand out.
+///
+/// The app starts with a logged-in session (`fake_auth_session`), because
+/// `connect_to_node` requires one; the fake nodes in these tests do not
+/// verify tokens.
 pub fn make_test_app() -> tauri::App<tauri::test::MockRuntime> {
+    let state = crate::state::AppState::new("http://localhost:0".to_string());
+    *state.auth.try_write().expect("fresh lock") = Some(fake_auth_session());
     tauri::test::mock_builder()
-        .manage(crate::state::AppState::new("http://localhost:0".to_string()))
+        .manage(state)
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .expect("mock tauri app must build")
+}
+
+/// A session as `login` would build it, signed by a test BFF key.
+pub fn fake_auth_session() -> crate::commands::auth::AuthSession {
+    use entropy_protocol::{auth, e2e::E2eIdentity, types::UserId};
+    let key = auth::signing_key_from_secret("secreto-del-bff-de-pruebas-del-cliente-32").unwrap();
+    let identity = E2eIdentity::generate();
+    let user_id = UserId::new();
+    let token = auth::sign_token(
+        &key,
+        &auth::SessionClaims {
+            sub: user_id,
+            username: "tester".into(),
+            e2e_pk: identity.public_key_b64(),
+            iat: 0,
+            exp: i64::MAX,
+        },
+    );
+    crate::commands::auth::AuthSession {
+        user_id,
+        username: "tester".into(),
+        token,
+        identity,
+        bff_key: key.verifying_key(),
+        bff_url: "http://localhost:0".into(),
+    }
 }

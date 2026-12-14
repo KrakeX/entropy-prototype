@@ -1,5 +1,5 @@
-use entropy_protocol::messages::{ClientMessage, HelloMessage, JoinedChannelMessage, ServerMessage};
-use entropy_protocol::types::UserId;
+use entropy_protocol::e2e::E2eChannel;
+use entropy_protocol::messages::{ClientMessage, ErrorCode, HelloMessage, JoinedChannelMessage, ServerMessage};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
 use tokio::sync::{oneshot, Mutex};
@@ -59,12 +59,19 @@ pub async fn connect_to_node<R: tauri::Runtime>(
         .await
         .map_err(|e| format!("Error abriendo stream de señalización: {e}"))?;
 
-    // 3. Enviar Hello — el user_id es efímero para esta sesión
-    let user_id = UserId::new();
+    // 3. Enviar Hello con la identidad de la sesión (token firmado por el BFF).
+    let session = state
+        .auth
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Inicia sesión antes de conectarte a un nodo".to_string())?;
+    let user_id = session.user_id;
+    let my_token = session.token.clone();
     let hello = ClientMessage::Hello(HelloMessage {
         user_id,
         protocol_version: entropy_protocol::constants::PROTOCOL_VERSION,
-        session_token: "stub".to_string(),
+        session_token: session.token.clone(),
     });
 
     quic_client::send_framed(&mut send, &hello)
@@ -89,6 +96,9 @@ pub async fn connect_to_node<R: tauri::Runtime>(
 
     let welcome = match server_msg {
         ServerMessage::Welcome(w) => w,
+        ServerMessage::Error(e) if e.code == ErrorCode::InvalidSessionToken => {
+            return Err("Tu sesión no es válida o expiró: vuelve a iniciar sesión".to_string());
+        }
         ServerMessage::Error(e) => {
             return Err(format!("Nodo rechazó la conexión: {:?} — {}", e.code, e.message));
         }
@@ -128,16 +138,23 @@ pub async fn connect_to_node<R: tauri::Runtime>(
     // session on a server-initiated LeftChannel/Goodbye), out of Phase 3
     // scope.
     let _voice_session = state.voice_session.clone();
+    // Estado E2E y stream de envío: el loop responde el intercambio de claves.
+    let e2e = state.e2e.clone();
+    let quic_send = state.quic_send.clone();
     tokio::spawn(async move {
         tracing::debug!("Iniciando loop de recepción de mensajes del nodo");
         loop {
             match quic_client::recv_framed(&mut recv).await {
                 Ok(bytes) => match serde_json::from_slice::<ServerMessage>(&bytes) {
                     Ok(server_msg) => {
-                        if let Some(joined) = dispatch_server_message(server_msg, &pending_join).await {
+                        let dispatched = dispatch_server_message(server_msg, &pending_join, &e2e, &my_token).await;
+                        if let Some(joined) = dispatched.joined {
                             if let Err(e) = app.emit(EVENT_VOICE_JOINED, &joined) {
                                 tracing::warn!(error = %e, "failed to emit voice://joined event");
                             }
+                        }
+                        if let Err(e) = send_all(&quic_send, &dispatched.outgoing).await {
+                            tracing::warn!(error = %e, "no se pudo responder el intercambio de claves");
                         }
                     }
                     Err(e) => tracing::warn!(error = %e, "mensaje del nodo malformado"),
@@ -156,7 +173,7 @@ pub async fn connect_to_node<R: tauri::Runtime>(
         port_udp,
         port_quic,
         latency_ms: 0,
-        encryption_status: "handshake_ok".to_string(),
+        encryption_status: "authenticated".to_string(),
     })
 }
 
@@ -175,7 +192,8 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<(), String> {
         conn.close(0u32.into(), b"client_disconnect");
     }
 
-    // Limpiar metadatos de conexión
+    // Limpiar metadatos de conexión y claves del canal
+    *state.e2e.lock().unwrap() = None;
     *state.current_connection.write().await = None;
     *state.self_user_id.write().await = None;
 
@@ -199,21 +217,49 @@ pub async fn get_connection_status(
     })
 }
 
-/// Task 3.5 [Req: JoinedChannel Dispatch In The Existing Recv Loop]. Extends
-/// the recv loop's dispatch: `ServerMessage::JoinedChannel(m)` takes the
-/// pending join sender (if one is waiting) and resolves it with `m`;
-/// every other variant keeps the pre-existing `debug!` behavior. Returns
-/// `Some(m)` on a `JoinedChannel` (so the caller can still emit the
-/// `voice://joined` event even when nobody was waiting — e.g. a stray/late
-/// server message), `None` otherwise.
+/// Resultado de despachar un mensaje del nodo.
+#[derive(Debug, Default)]
+pub(crate) struct Dispatched {
+    /// `Some` si llegó un `JoinedChannel` (para emitir `voice://joined`).
+    pub joined: Option<JoinedChannelMessage>,
+    /// Mensajes que hay que enviar al nodo como respuesta (intercambio de claves).
+    pub outgoing: Vec<ClientMessage>,
+}
+
+/// Escribe varios mensajes en el stream de señalización.
+pub(crate) async fn send_all(
+    quic_send: &Mutex<Option<quinn::SendStream>>,
+    msgs: &[ClientMessage],
+) -> anyhow::Result<()> {
+    if msgs.is_empty() {
+        return Ok(());
+    }
+    let mut guard = quic_send.lock().await;
+    let send = guard
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("no hay stream de señalización activo"))?;
+    for msg in msgs {
+        quic_client::send_framed(send, msg).await?;
+    }
+    Ok(())
+}
+
+/// Task 3.5 [Req: JoinedChannel Dispatch In The Existing Recv Loop], extendido con
+/// el intercambio de claves E2E:
+/// - `JoinedChannel`: resuelve el join pendiente (si hay) y se devuelve en `joined`.
+/// - `KeyExchangeRelay`: se procesa con el estado E2E del canal activo y las
+///   respuestas (Answer / SenderKey) se devuelven en `outgoing`.
+/// - `UserLeft`: se rota la clave propia y se reparte a los que quedan.
+/// - Cualquier otro: solo `debug!`.
 ///
-/// Deliberately free of `tauri::AppHandle` so it is unit-testable with a
-/// bare `oneshot` channel — the actual `app.emit(...)` call stays in the
-/// spawned loop, the one place that genuinely needs a live `AppHandle`.
+/// No toca `tauri::AppHandle` ni la red: el llamador emite el evento y escribe
+/// `outgoing`, así esta función se prueba sin red.
 pub(crate) async fn dispatch_server_message(
     msg: ServerMessage,
     pending_join: &Mutex<Option<oneshot::Sender<JoinedChannelMessage>>>,
-) -> Option<JoinedChannelMessage> {
+    e2e: &std::sync::Mutex<Option<E2eChannel>>,
+    my_token: &str,
+) -> Dispatched {
     match msg {
         ServerMessage::JoinedChannel(joined) => {
             match pending_join.lock().await.take() {
@@ -227,11 +273,37 @@ pub(crate) async fn dispatch_server_message(
                     );
                 }
             }
-            Some(joined)
+            Dispatched { joined: Some(joined), outgoing: Vec::new() }
+        }
+        ServerMessage::KeyExchangeRelay(kex) => {
+            let mut guard = e2e.lock().unwrap();
+            let Some(channel) = guard.as_mut() else {
+                tracing::debug!("intercambio de claves fuera de un canal: ignorado");
+                return Dispatched::default();
+            };
+            let channel_id = channel.channel_id();
+            let now = chrono::Utc::now().timestamp();
+            match crate::crypto::e2e_client::on_key_exchange(channel, channel_id, my_token, &kex, now) {
+                Ok(outgoing) => Dispatched { joined: None, outgoing },
+                Err(e) => {
+                    tracing::warn!(error = %e, "intercambio de claves rechazado");
+                    Dispatched::default()
+                }
+            }
+        }
+        ServerMessage::UserLeft { channel_id, user_id } => {
+            let mut guard = e2e.lock().unwrap();
+            match guard.as_mut() {
+                Some(channel) if channel.channel_id() == channel_id => Dispatched {
+                    joined: None,
+                    outgoing: crate::crypto::e2e_client::on_user_left(channel, channel_id, user_id),
+                },
+                _ => Dispatched::default(),
+            }
         }
         other => {
             tracing::debug!(?other, "mensaje recibido del nodo");
-            None
+            Dispatched::default()
         }
     }
 }
@@ -263,11 +335,15 @@ mod tests {
         let pending: Mutex<Option<oneshot::Sender<JoinedChannelMessage>>> = Mutex::new(Some(tx));
 
         let channel_id = ChannelId::new();
+        let no_e2e = std::sync::Mutex::new(None);
         let result = dispatch_server_message(
             ServerMessage::JoinedChannel(sample_joined(channel_id)),
             &pending,
+            &no_e2e,
+            "",
         )
-        .await;
+        .await
+        .joined;
 
         assert!(result.is_some(), "dispatch must return the JoinedChannel payload");
         assert_eq!(result.unwrap().channel_id, channel_id);
@@ -291,11 +367,15 @@ mod tests {
         let pending: Mutex<Option<oneshot::Sender<JoinedChannelMessage>>> = Mutex::new(None);
         let channel_id = ChannelId::new();
 
+        let no_e2e = std::sync::Mutex::new(None);
         let result = dispatch_server_message(
             ServerMessage::JoinedChannel(sample_joined(channel_id)),
             &pending,
+            &no_e2e,
+            "",
         )
-        .await;
+        .await
+        .joined;
 
         assert_eq!(result.map(|m| m.channel_id), Some(channel_id));
     }
@@ -307,13 +387,17 @@ mod tests {
         let (tx, rx) = oneshot::channel::<JoinedChannelMessage>();
         let pending: Mutex<Option<oneshot::Sender<JoinedChannelMessage>>> = Mutex::new(Some(tx));
 
+        let no_e2e = std::sync::Mutex::new(None);
         let result = dispatch_server_message(
             ServerMessage::Pong { echo_timestamp_ms: 1, server_timestamp_ms: 2 },
             &pending,
+            &no_e2e,
+            "",
         )
         .await;
 
-        assert!(result.is_none(), "a non-JoinedChannel variant must not produce an emit payload");
+        assert!(result.joined.is_none(), "a non-JoinedChannel variant must not produce an emit payload");
+        assert!(result.outgoing.is_empty());
         assert!(
             pending.lock().await.is_some(),
             "the pending sender must be left untouched by an unrelated variant"

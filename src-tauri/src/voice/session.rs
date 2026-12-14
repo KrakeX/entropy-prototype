@@ -1,11 +1,8 @@
 //! `VoiceSession`: owns the capture stream, playback stream, and UDP
 //! send/recv workers for one joined voice channel as a single unit
-//! (design.md D5). Phase 2 (S2) wires the real cpal capture/playback
-//! threads and the two SPSC sample rings in here; the Tokio-side ring
-//! halves (`capture_ring_consumer`/`playback_ring_producer`) are stored but
-//! not yet drained/filled by the send/recv tasks — that wiring is Phase 3
-//! (S3) scope, once the pipeline activates on `JoinedChannel` (design.md
-//! D9).
+//! (design.md D5). The Tokio-side ring halves are moved into the send/recv
+//! tasks: the send task drains the capture ring (mic → Opus → E2E → UDP) and
+//! the recv task fills the playback ring (UDP → E2E → Opus → mixer).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -75,16 +72,6 @@ pub struct VoiceSession {
     #[allow(dead_code)]
     stream_stop: Arc<AtomicBool>,
 
-    /// The Tokio-side halves of the two SPSC rings (design.md D2): the
-    /// capture ring's consumer (send task drains it — Phase 3, S3, wiring)
-    /// and the playback ring's producer (recv task fills it — Phase 3, S3,
-    /// wiring). Not yet read outside tests — Phase 2 (S2) only wires the
-    /// split and storage.
-    #[allow(dead_code)]
-    capture_ring_consumer: Option<ringbuf::HeapCons<f32>>,
-    #[allow(dead_code)]
-    playback_ring_producer: Option<ringbuf::HeapProd<f32>>,
-
     /// Mixer's known-sender set (design.md D7's `pending` map lives in
     /// `udp_client.rs`'s recv task; this is the participant-membership side,
     /// seeded from `JoinedChannel.existing_participants` — Phase 3, S3, task
@@ -115,16 +102,51 @@ impl VoiceSession {
     /// cleanup" — so a failed `start()` never leaks a running task or
     /// thread. Not yet wired into a Tauri command — that's
     /// `join_voice_channel` (Phase 3, S3, task 3.7).
-    #[allow(dead_code)]
     pub async fn start(
         node_ip: &str,
         port_udp: u16,
         channel_id: ChannelId,
         self_id: UserId,
+        e2e: Arc<std::sync::Mutex<Option<entropy_protocol::e2e::E2eChannel>>>,
+        mic_muted: Arc<AtomicBool>,
+        deafened: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect((node_ip, port_udp)).await?;
         let socket = Arc::new(socket);
+
+        let stream_stop = Arc::new(AtomicBool::new(false));
+
+        // Anillos de muestras (design.md D2): cpal escribe/lee en un extremo y las
+        // tareas de red en el otro.
+        let capture_rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
+        let (capture_producer, capture_ring_consumer) = capture_rb.split();
+        let playback_rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
+        let (playback_ring_producer, playback_consumer) = playback_rb.split();
+
+        // Primero el audio: si el micrófono o los parlantes fallan, no queda nada
+        // de red corriendo que limpiar (design.md D5, partial-start cleanup).
+        let capture_stream_thread =
+            capture::spawn_capture_thread(capture_producer, Arc::clone(&stream_stop))
+                .map_err(|e| e.context("capture stream failed to start"))?;
+        let playback_stream_thread =
+            match playback::spawn_playback_thread(playback_consumer, Arc::clone(&stream_stop)) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    stream_stop.store(true, Ordering::Relaxed);
+                    let _ = capture_stream_thread.join();
+                    return Err(e.context("playback stream failed to start"));
+                }
+            };
+        let encoder = match codec::VoiceEncoder::new(codec::MAX_ENCODED_BYTES - entropy_protocol::e2e::VOICE_E2E_OVERHEAD) {
+            Ok(enc) => enc,
+            Err(e) => {
+                stream_stop.store(true, Ordering::Relaxed);
+                let _ = capture_stream_thread.join();
+                let _ = playback_stream_thread.join();
+                return Err(e.context("opus encoder failed to start"));
+            }
+        };
 
         let (send_shutdown_tx, send_shutdown_rx) = mpsc::channel(1);
         let (recv_shutdown_tx, recv_shutdown_rx) = mpsc::channel(1);
@@ -135,41 +157,23 @@ impl VoiceSession {
             self_id,
             udp_client::KEEPALIVE_INTERVAL,
             send_shutdown_rx,
+            Some(udp_client::SendAudio {
+                capture: capture_ring_consumer,
+                encoder,
+                e2e: Arc::clone(&e2e),
+                mic_muted,
+            }),
         ));
         let recv_task = tokio::spawn(udp_client::run_recv_task(
             Arc::clone(&socket),
             self_id,
             recv_shutdown_rx,
+            Some(udp_client::RecvAudio {
+                playback: playback_ring_producer,
+                e2e,
+                deafened,
+            }),
         ));
-
-        let stream_stop = Arc::new(AtomicBool::new(false));
-
-        let capture_rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
-        let (capture_producer, capture_ring_consumer) = capture_rb.split();
-        let playback_rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
-        let (playback_ring_producer, playback_consumer) = playback_rb.split();
-
-        let capture_stream_thread =
-            match capture::spawn_capture_thread(capture_producer, Arc::clone(&stream_stop)) {
-                Ok(handle) => handle,
-                Err(e) => {
-                    Self::shutdown_udp_tasks(send_shutdown_tx, recv_shutdown_tx, send_task, recv_task)
-                        .await;
-                    return Err(e.context("capture stream failed to start"));
-                }
-            };
-
-        let playback_stream_thread =
-            match playback::spawn_playback_thread(playback_consumer, Arc::clone(&stream_stop)) {
-                Ok(handle) => handle,
-                Err(e) => {
-                    stream_stop.store(true, Ordering::Relaxed);
-                    let _ = capture_stream_thread.join();
-                    Self::shutdown_udp_tasks(send_shutdown_tx, recv_shutdown_tx, send_task, recv_task)
-                        .await;
-                    return Err(e.context("playback stream failed to start"));
-                }
-            };
 
         Ok(Self {
             channel_id,
@@ -178,8 +182,6 @@ impl VoiceSession {
             capture_stream_thread: Some(capture_stream_thread),
             playback_stream_thread: Some(playback_stream_thread),
             stream_stop,
-            capture_ring_consumer: Some(capture_ring_consumer),
-            playback_ring_producer: Some(playback_ring_producer),
             known_senders: Arc::new(AsyncMutex::new(HashSet::new())),
             send_task,
             recv_task,
@@ -196,23 +198,6 @@ impl VoiceSession {
     pub async fn seed_known_senders(&self, participants: impl IntoIterator<Item = UserId>) {
         let mut known = self.known_senders.lock().await;
         merge_known_senders(&mut known, participants);
-    }
-
-    /// Partial-start cleanup helper (design.md D5): signals both UDP tasks
-    /// to shut down gracefully and awaits them, exactly the send/recv half
-    /// of `stop()`'s teardown. Shared by every `start()` failure branch so
-    /// a capture/playback startup error never leaves the UDP tasks running
-    /// detached.
-    async fn shutdown_udp_tasks(
-        send_shutdown_tx: mpsc::Sender<()>,
-        recv_shutdown_tx: mpsc::Sender<()>,
-        send_task: tokio::task::JoinHandle<()>,
-        recv_task: tokio::task::JoinHandle<()>,
-    ) {
-        let _ = send_shutdown_tx.send(()).await;
-        let _ = recv_shutdown_tx.send(()).await;
-        let _ = send_task.await;
-        let _ = recv_task.await;
     }
 
     /// Stops every sub-component: signals both tasks to shut down gracefully
@@ -246,6 +231,14 @@ impl VoiceSession {
 mod tests {
     use super::*;
 
+    fn test_e2e() -> Arc<std::sync::Mutex<Option<entropy_protocol::e2e::E2eChannel>>> {
+        Arc::new(std::sync::Mutex::new(None))
+    }
+
+    fn test_flag() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+
     /// Task 1.6 runtime harness, extended by task 2.5: `VoiceSession::start()`
     /// against a real local UDP "node" endpoint never hangs (bounded
     /// timeout). Since Phase 2 (S2), `start()` also attempts to open real
@@ -276,7 +269,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(12),
-            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id),
+            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id, test_e2e(), test_flag(), test_flag()),
         )
         .await
         .expect("start() must not hang past its own bounded readiness timeouts");
@@ -322,7 +315,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(12),
-            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id),
+            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id, test_e2e(), test_flag(), test_flag()),
         )
         .await
         .expect("start() must not hang past its own bounded readiness timeouts");
@@ -373,7 +366,7 @@ mod tests {
         // depend on this outer bound to terminate.
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id),
+            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id, test_e2e(), test_flag(), test_flag()),
         )
         .await
         .expect("start() must not hang past its own bounded readiness timeouts");
@@ -387,14 +380,6 @@ mod tests {
                 assert!(
                     session.playback_stream_thread.is_some(),
                     "playback thread must be wired when start() succeeds"
-                );
-                assert!(
-                    session.capture_ring_consumer.is_some(),
-                    "capture ring's async-side consumer must be stored when start() succeeds"
-                );
-                assert!(
-                    session.playback_ring_producer.is_some(),
-                    "playback ring's async-side producer must be stored when start() succeeds"
                 );
 
                 tokio::time::timeout(std::time::Duration::from_secs(3), session.stop())
