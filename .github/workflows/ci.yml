@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec vp check
+      - run: pnpm test
+      - run: pnpm exec vp build --outDir "$RUNNER_TEMP/build"
+
+  # The Rust side depends on entropy-protocol, which lives in the private
+  # entropy-architecture repository. This job stays skipped until the repository
+  # variable RUST_CI_ENABLED is "true" and the secret SERVER_REPO_TOKEN holds a
+  # fine-grained token with read-only access to that repository's contents.
+  # Pull requests from forks never receive the secret, so they skip it too.
+  rust:
+    if: >-
+      vars.RUST_CI_ENABLED == 'true' &&
+      (github.event_name == 'push' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entropy-desktop-app
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: KrakeX/entropy-architecture
+          token: ${{ secrets.SERVER_REPO_TOKEN }}
+          path: entropy-server-nodes
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Test
+        working-directory: entropy-desktop-app/src-tauri
+        run: cargo test --locked --lib
