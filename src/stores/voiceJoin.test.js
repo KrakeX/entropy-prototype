@@ -5,8 +5,23 @@ vi.mock("../utils/tauri.js", () => ({
   isTauri: vi.fn(() => false),
 }));
 
-import { invoke } from "../utils/tauri.js";
-import { voiceJoin, joinVoiceChannelByName } from "./voiceJoin.svelte.js";
+const listeners = {};
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name, cb) => {
+    listeners[name] = cb;
+    return () => {};
+  }),
+}));
+
+import { invoke, isTauri } from "../utils/tauri.js";
+import {
+  voiceJoin,
+  joinVoiceChannelByName,
+  leaveVoiceChannel,
+  toggleMute,
+  toggleDeafen,
+  listenForVoiceJoinedEvent,
+} from "./voiceJoin.svelte.js";
 
 /**
  * Task 4.7 [Req: UI Join Trigger — both scenarios]. This is the closest
@@ -72,5 +87,88 @@ describe("voiceJoin store — typed-name join trigger (design.md D8/D9)", () => 
       { channelId: "  Competitivo " },
       null,
     );
+  });
+});
+
+describe("voiceJoin store — S4 voice controls", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    voiceJoin.status = "joined";
+    voiceJoin.channelName = "Lobby";
+    voiceJoin.channelInfo = { id: "abc", name: "Lobby", participants: [] };
+    voiceJoin.error = null;
+    voiceJoin.controlError = null;
+    voiceJoin.micMuted = false;
+    voiceJoin.deafened = false;
+  });
+
+  it("toggleMute calls toggle_mute and shows the value the backend returned", async () => {
+    invoke.mockResolvedValue(true);
+    await toggleMute();
+    expect(invoke).toHaveBeenCalledWith("toggle_mute", {}, true);
+    expect(voiceJoin.micMuted).toBe(true);
+
+    // The backend is the source of truth, not a local flip.
+    invoke.mockResolvedValue(true);
+    await toggleMute();
+    expect(voiceJoin.micMuted).toBe(true);
+  });
+
+  it("toggleDeafen calls toggle_deafen and shows the value the backend returned", async () => {
+    invoke.mockResolvedValue(true);
+    await toggleDeafen();
+    expect(invoke).toHaveBeenCalledWith("toggle_deafen", {}, true);
+    expect(voiceJoin.deafened).toBe(true);
+    invoke.mockResolvedValue(false);
+    await toggleDeafen();
+    expect(voiceJoin.deafened).toBe(false);
+  });
+
+  it("a toggle error is surfaced and the state is unchanged", async () => {
+    invoke.mockRejectedValue("fallo del backend");
+    await toggleMute();
+    expect(voiceJoin.micMuted).toBe(false);
+    expect(voiceJoin.controlError).toBe("fallo del backend");
+  });
+
+  it("leaveVoiceChannel calls leave_voice_channel and resets the voice state", async () => {
+    invoke.mockResolvedValue(null);
+    await leaveVoiceChannel();
+    expect(invoke).toHaveBeenCalledWith("leave_voice_channel", {}, null);
+    expect(voiceJoin.status).toBe("idle");
+    expect(voiceJoin.channelName).toBeNull();
+    expect(voiceJoin.channelInfo).toBeNull();
+    expect(voiceJoin.controlError).toBeNull();
+  });
+
+  it("a leave error is surfaced and the voice state is still reset", async () => {
+    invoke.mockRejectedValue("error deteniendo la sesión de voz: x");
+    await leaveVoiceChannel();
+    expect(voiceJoin.status).toBe("idle");
+    expect(voiceJoin.channelName).toBeNull();
+    expect(voiceJoin.controlError).toBe("error deteniendo la sesión de voz: x");
+  });
+
+  it("a second join cannot start while one is in progress", async () => {
+    voiceJoin.status = "idle";
+    let resolveFirst;
+    invoke.mockReturnValueOnce(new Promise((r) => (resolveFirst = r)));
+    const first = joinVoiceChannelByName("Lobby");
+    await joinVoiceChannelByName("Otra");
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(voiceJoin.channelName).toBe("Lobby");
+    resolveFirst({ id: "abc", name: "Lobby", participants: [] });
+    await first;
+    expect(voiceJoin.status).toBe("joined");
+  });
+
+  it("connection://closed resets the voice state", async () => {
+    isTauri.mockReturnValue(true);
+    await listenForVoiceJoinedEvent();
+    expect(listeners["connection://closed"]).toBeTypeOf("function");
+    listeners["connection://closed"]({ payload: null });
+    expect(voiceJoin.status).toBe("idle");
+    expect(voiceJoin.channelName).toBeNull();
+    isTauri.mockReturnValue(false);
   });
 });

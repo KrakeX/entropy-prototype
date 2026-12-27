@@ -5,7 +5,7 @@ use tauri::State;
 
 use entropy_protocol::e2e::E2eChannel;
 use entropy_protocol::messages::{ClientMessage, JoinChannelMessage, JoinedChannelMessage, LeaveChannelMessage};
-use entropy_protocol::types::ChannelType;
+use entropy_protocol::types::{ChannelId, ChannelType, UserId};
 
 use crate::commands::connection::send_all;
 use crate::crypto::e2e_client::offers_for;
@@ -16,6 +16,9 @@ use crate::voice::session::{merge_known_senders, VoiceSession};
 /// Bound on the round trip to the node's `JoinedChannel` reply (design.md
 /// D9): a real, user-visible error on timeout, never a hang.
 const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Cota para avisar `LeaveChannel` al nodo: salir nunca espera a un nodo caído.
+const LEAVE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParticipantInfo {
@@ -64,6 +67,8 @@ pub async fn join_voice_channel(
     channel_id: String,
 ) -> Result<ChannelInfo, String> {
     tracing::info!("Joining voice channel {}", channel_id);
+    // Un solo join/leave/connect/disconnect/logout a la vez (S3).
+    let _lifecycle = state.lifecycle.lock().await;
 
     let cid: entropy_protocol::types::ChannelId = match channel_id.parse() {
         Ok(id) => id,
@@ -78,17 +83,29 @@ pub async fn join_voice_channel(
         .await
         .clone()
         .ok_or_else(|| "Inicia sesión antes de unirte a un canal".to_string())?;
+
+    // Si ya estamos en un canal, primero salir de él: LeaveChannel, audio
+    // detenido y claves viejas borradas. Recién después se instalan las nuevas.
+    if let Err(e) = teardown_voice(&state, true).await {
+        tracing::warn!(error = %e, "error al salir del canal anterior");
+    }
+
     *state.e2e.lock().unwrap() = Some(E2eChannel::new(
         auth.identity.clone(),
         auth.user_id,
         cid,
         auth.bff_key,
     ));
+    state.trace(|| format!("keys_installed:{cid}"));
 
-    let result = join_inner(&state, cid, channel_id, &auth.token).await;
+    let mut join_sent = false;
+    let result = join_inner(&state, cid, channel_id, &auth.token, &mut join_sent).await;
     if result.is_err() {
-        // Un join fallido no debe dejar claves de un canal en el que no estamos.
-        *state.e2e.lock().unwrap() = None;
+        // Un join fallido no deja sesión, claves, canal ni join pendiente; si el
+        // nodo ya recibió JoinChannel, se le avisa la salida.
+        if let Err(e) = teardown_voice(&state, join_sent).await {
+            tracing::warn!(error = %e, "error limpiando un join fallido");
+        }
     }
     result
 }
@@ -99,6 +116,7 @@ async fn join_inner(
     cid: entropy_protocol::types::ChannelId,
     channel_id: String,
     my_token: &str,
+    join_sent: &mut bool,
 ) -> Result<ChannelInfo, String> {
     // Install the pending_join sender BEFORE writing JoinChannel — the
     // recv loop could in principle dispatch the reply before this async fn
@@ -119,16 +137,31 @@ async fn join_inner(
         quic_client::send_framed(send, &join_msg)
             .await
             .map_err(|e| format!("error enviando JoinChannel: {e}"))?;
+        *join_sent = true;
     }
+    state.trace(|| format!("join_sent:{cid}"));
 
-    let joined = tokio::time::timeout(JOIN_TIMEOUT, join_rx)
+    // Si la conexión muere mientras esperamos, el join falla enseguida (no al
+    // agotar JOIN_TIMEOUT) y suelta el lock del ciclo de vida para que el loop
+    // de recepción pueda limpiar.
+    let connection = state
+        .quic_connection
+        .lock()
         .await
-        .map_err(|_| {
-            "tiempo de espera agotado esperando JoinedChannel del nodo".to_string()
-        })?
-        .map_err(|_| {
-            "el canal de correlación de join se cerró antes de recibir una respuesta".to_string()
-        })?;
+        .clone()
+        .ok_or_else(|| "no hay conexión activa al nodo".to_string())?;
+    let joined = tokio::select! {
+        reply = tokio::time::timeout(JOIN_TIMEOUT, join_rx) => reply
+            .map_err(|_| {
+                "tiempo de espera agotado esperando JoinedChannel del nodo".to_string()
+            })?
+            .map_err(|_| {
+                "el canal de correlación de join se cerró antes de recibir una respuesta".to_string()
+            })?,
+        _ = connection.closed() => {
+            return Err("la conexión con el nodo se cerró antes de unirse al canal".to_string());
+        }
+    };
 
     let self_id = state
         .self_user_id
@@ -153,15 +186,7 @@ async fn join_inner(
 
     // D5 ordering: start() completes fully BEFORE the voice_session mutex
     // is ever touched.
-    let session = VoiceSession::start(
-        &node_ip,
-        port_udp,
-        cid,
-        self_id,
-        state.e2e.clone(),
-        state.mic_muted.clone(),
-        state.audio_muted.clone(),
-    )
+    let session = start_voice_session(state, &node_ip, port_udp, cid, self_id)
     .await
     .map_err(|e| format!("no se pudo iniciar la sesión de voz: {e}"))?;
 
@@ -203,30 +228,87 @@ async fn join_inner(
 }
 
 /// Abandona el canal de voz actual: avisa al nodo (los demás rotan sus claves),
-/// detiene el audio y borra las claves E2E del canal.
+/// detiene el audio y borra las claves E2E del canal. El estado queda limpio
+/// aunque el nodo no responda o detener el audio falle; ese error se devuelve.
 #[tauri::command]
 pub async fn leave_voice_channel(state: State<'_, AppState>) -> Result<(), String> {
     tracing::info!("Leaving voice channel");
-    let channel_id = state.e2e.lock().unwrap().as_ref().map(|c| c.channel_id());
+    let _lifecycle = state.lifecycle.lock().await;
+    teardown_voice(&state, true).await
+}
 
-    if let Some(cid) = channel_id {
-        let leave = ClientMessage::LeaveChannel(LeaveChannelMessage { channel_id: cid });
-        if let Err(e) = send_all(&state.quic_send, &[leave]).await {
-            tracing::warn!(error = %e, "no se pudo avisar la salida al nodo");
+/// Cierre único del estado de voz, usado por leave, join, connect, disconnect,
+/// logout y el loop de recepción. El llamador ya tiene `state.lifecycle`.
+///
+/// En orden: avisa `LeaveChannel` al nodo (si `notify_node`), detiene el
+/// audio, borra las claves E2E, el canal actual y el join pendiente. Siempre
+/// limpia todo; devuelve el error de `stop()` si lo hubo.
+pub(crate) async fn teardown_voice(state: &AppState, notify_node: bool) -> Result<(), String> {
+    let session = state.voice_session.lock().await.take();
+    let channel_id = state
+        .e2e
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.channel_id())
+        .or(session.as_ref().map(|s| s.channel_id));
+
+    if notify_node {
+        if let Some(cid) = channel_id {
+            let leave = ClientMessage::LeaveChannel(LeaveChannelMessage { channel_id: cid });
+            match tokio::time::timeout(LEAVE_SEND_TIMEOUT, send_all(&state.quic_send, &[leave])).await {
+                Ok(Ok(())) => state.trace(|| format!("leave_sent:{cid}")),
+                Ok(Err(e)) => tracing::warn!(error = %e, "no se pudo avisar la salida al nodo"),
+                Err(_) => tracing::warn!("el nodo no aceptó la salida a tiempo"),
+            }
         }
     }
 
     // Primero cortar el audio, después olvidar las claves.
-    let session = state.voice_session.lock().await.take();
+    let mut result = Ok(());
     if let Some(session) = session {
-        session
-            .stop()
-            .await
-            .map_err(|e| format!("error deteniendo la sesión de voz: {e}"))?;
+        if let Err(e) = session.stop().await {
+            result = Err(format!("error deteniendo la sesión de voz: {e}"));
+        }
+        state.trace(|| "voice_stopped".to_string());
     }
-    *state.e2e.lock().unwrap() = None;
+    if state.e2e.lock().unwrap().take().is_some() {
+        state.trace(|| "keys_dropped".to_string());
+    }
     *state.current_voice_channel.write().await = None;
-    Ok(())
+    *state.pending_join.lock().await = None;
+    result
+}
+
+/// Arranca la sesión de voz; en tests puede ser sin hardware de audio o fallar.
+async fn start_voice_session(
+    state: &AppState,
+    node_ip: &str,
+    port_udp: u16,
+    cid: ChannelId,
+    self_id: UserId,
+) -> anyhow::Result<VoiceSession> {
+    #[cfg(test)]
+    {
+        let mode = *state.test_audio.lock().unwrap();
+        match mode {
+            crate::state::TestAudio::WithoutAudio => {
+                return VoiceSession::start_without_audio(node_ip, port_udp, cid, self_id).await;
+            }
+            crate::state::TestAudio::Fail => anyhow::bail!("audio de prueba no disponible"),
+            crate::state::TestAudio::Real => {}
+        }
+    }
+    VoiceSession::start(
+        node_ip,
+        port_udp,
+        cid,
+        self_id,
+        state.e2e.clone(),
+        state.mic_muted.clone(),
+        state.audio_muted.clone(),
+    )
+    .await
 }
 
 /// Envía un mensaje de texto al canal especificado a través de la conexión QUIC.
@@ -551,5 +633,168 @@ mod tests {
             .await
             .expect("fake node task must complete — if it hangs, join_voice_channel never wrote JoinChannel, meaning the typed-name fallback did not run")
             .expect("fake node task must not panic");
+    }
+
+    // -----------------------------------------------------------------
+    // S3 — one voice session at a time. Sessions without audio hardware
+    // (`TestAudio::WithoutAudio`), real QUIC against the fake node.
+    // -----------------------------------------------------------------
+
+    use crate::test_support::{assert_no_voice_state, connect, join, make_test_app_without_audio, FakeNode};
+
+    async fn voice_probe(state: &AppState) -> crate::voice::session::SessionProbe {
+        state.voice_session.lock().await.as_ref().expect("a voice session").probe()
+    }
+
+    fn position(log: &[String], event: &str) -> usize {
+        log.iter().position(|e| e == event).unwrap_or_else(|| panic!("missing step {event} in {log:?}"))
+    }
+
+    #[tokio::test]
+    async fn switching_channels_leaves_the_old_one_before_joining_the_new_one() {
+        let app = make_test_app_without_audio();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        let state = app.state::<AppState>();
+
+        let (a, b) = (ChannelId::new(), ChannelId::new());
+        join(&app, &mut side, a).await;
+        let old = voice_probe(&state).await;
+        state.trace_log.lock().unwrap().clear();
+
+        let (result, ()) = tokio::join!(join_voice_channel(app.state::<AppState>(), b.to_string()), async {
+            match side.next(5).await {
+                ClientMessage::LeaveChannel(m) => assert_eq!(m.channel_id, a, "must leave the old channel"),
+                other => panic!("expected LeaveChannel(A) first, got {other:?}"),
+            }
+            match side.next(5).await {
+                ClientMessage::JoinChannel(m) => assert_eq!(m.channel_id, b),
+                other => panic!("expected JoinChannel(B), got {other:?}"),
+            }
+            assert!(old.stopped(), "the old session must be stopped before JoinChannel(B)");
+            side.reply_joined(b).await;
+        });
+        result.expect("the switch must succeed");
+
+        let log = state.trace_log.lock().unwrap().clone();
+        let leave = position(&log, &format!("leave_sent:{a}"));
+        let stopped = position(&log, "voice_stopped");
+        let dropped = position(&log, "keys_dropped");
+        let installed = position(&log, &format!("keys_installed:{b}"));
+        let join_sent = position(&log, &format!("join_sent:{b}"));
+        assert!(leave < stopped && stopped < dropped && dropped < installed && installed < join_sent, "{log:?}");
+
+        assert_eq!(state.e2e.lock().unwrap().as_ref().map(|c| c.channel_id()), Some(b));
+        assert_eq!(state.voice_session.lock().await.as_ref().map(|s| s.channel_id), Some(b));
+        assert_eq!(state.current_voice_channel.read().await.clone(), Some(b.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_join_sends_leave_and_leaves_no_voice_state() {
+        let app = make_test_app_without_audio();
+        *app.state::<AppState>().test_audio.lock().unwrap() = crate::state::TestAudio::Fail;
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+
+        let a = ChannelId::new();
+        let (result, ()) = tokio::join!(join_voice_channel(app.state::<AppState>(), a.to_string()), async {
+            assert_eq!(side.accept_join().await, a);
+            match side.next(5).await {
+                ClientMessage::LeaveChannel(m) => assert_eq!(m.channel_id, a),
+                other => panic!("a failed join must send LeaveChannel, got {other:?}"),
+            }
+        });
+        let err = result.expect_err("the audio failure must surface");
+        assert!(err.contains("sesión de voz"), "{err}");
+        assert_no_voice_state(&app.state::<AppState>()).await;
+    }
+
+    #[tokio::test]
+    async fn a_join_fails_promptly_when_the_node_closes_the_connection() {
+        let app = make_test_app_without_audio();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+
+        let started = std::time::Instant::now();
+        let (result, ()) = tokio::join!(join_voice_channel(app.state::<AppState>(), ChannelId::new().to_string()), async {
+            assert!(matches!(side.next(5).await, ClientMessage::JoinChannel(_)));
+            side.conn.close(0u32.into(), b"node_shutdown");
+        });
+        assert!(result.is_err(), "the join must fail");
+        assert!(started.elapsed() < Duration::from_secs(2), "must fail promptly, not at JOIN_TIMEOUT");
+        assert_no_voice_state(&app.state::<AppState>()).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_joins_are_serialized() {
+        let app = make_test_app_without_audio();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+
+        let (a, b) = (ChannelId::new(), ChannelId::new());
+        let (ra, rb, ()) = tokio::join!(
+            join_voice_channel(app.state::<AppState>(), a.to_string()),
+            join_voice_channel(app.state::<AppState>(), b.to_string()),
+            async {
+                let first = match side.next(5).await {
+                    ClientMessage::JoinChannel(m) => m.channel_id,
+                    other => panic!("expected JoinChannel, got {other:?}"),
+                };
+                assert!(side.silent_for(300).await, "the second join must wait for the first");
+                side.reply_joined(first).await;
+                match side.next(5).await {
+                    ClientMessage::LeaveChannel(m) => assert_eq!(m.channel_id, first),
+                    other => panic!("expected LeaveChannel(first), got {other:?}"),
+                }
+                let second = side.accept_join().await;
+                assert_ne!(first, second);
+            }
+        );
+        ra.expect("first join");
+        rb.expect("second join");
+        assert!(app.state::<AppState>().voice_session.lock().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn leave_clears_state_even_when_stopping_fails_and_the_node_is_unreachable() {
+        let app = make_test_app_without_audio();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        join(&app, &mut side, ChannelId::new()).await;
+        let state = app.state::<AppState>();
+
+        let probe = voice_probe(&state).await;
+        probe.send_task.abort(); // stop() will report a JoinError
+        *state.quic_send.lock().await = None; // the node is unreachable
+
+        let err = leave_voice_channel(app.state::<AppState>()).await.expect_err("the stop error must surface");
+        assert!(err.contains("deteniendo"), "{err}");
+        assert!(probe.stopped());
+        assert_no_voice_state(&state).await;
+    }
+
+    /// PRESERVE: a plain leave tells the node and clears everything.
+    #[tokio::test]
+    async fn leave_tells_the_node_and_clears_state() {
+        let app = make_test_app_without_audio();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        let a = ChannelId::new();
+        join(&app, &mut side, a).await;
+        let probe = voice_probe(&app.state::<AppState>()).await;
+
+        leave_voice_channel(app.state::<AppState>()).await.expect("leave");
+        match side.next(5).await {
+            ClientMessage::LeaveChannel(m) => assert_eq!(m.channel_id, a),
+            other => panic!("expected LeaveChannel, got {other:?}"),
+        }
+        assert!(probe.stopped());
+        assert_no_voice_state(&app.state::<AppState>()).await;
     }
 }

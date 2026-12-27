@@ -79,8 +79,10 @@ pub struct VoiceSession {
     /// this crate (state.rs, this struct's own send/recv task handles).
     pub known_senders: Arc<AsyncMutex<HashSet<UserId>>>,
 
-    send_task: tokio::task::JoinHandle<()>,
-    recv_task: tokio::task::JoinHandle<()>,
+    /// `Option` so `stop()` can take them out while `Drop` still exists: a
+    /// session dropped without `stop()` aborts whatever is left here.
+    send_task: Option<tokio::task::JoinHandle<()>>,
+    recv_task: Option<tokio::task::JoinHandle<()>>,
     /// Primary graceful teardown signal for the send task — #32's PRIMARY
     /// teardown mechanism, not `abort()`. Split into one sender per task
     /// (deviation from design.md D5's single `shutdown_tx` field, noted in
@@ -183,11 +185,64 @@ impl VoiceSession {
             playback_stream_thread: Some(playback_stream_thread),
             stream_stop,
             known_senders: Arc::new(AsyncMutex::new(HashSet::new())),
-            send_task,
-            recv_task,
+            send_task: Some(send_task),
+            recv_task: Some(recv_task),
             send_shutdown_tx,
             recv_shutdown_tx,
         })
+    }
+
+    /// Test-only session with the real UDP socket and network tasks but no
+    /// cpal threads, so lifecycle rules are testable without audio hardware.
+    #[cfg(test)]
+    pub async fn start_without_audio(
+        node_ip: &str,
+        port_udp: u16,
+        channel_id: ChannelId,
+        self_id: UserId,
+    ) -> anyhow::Result<Self> {
+        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        socket.connect((node_ip, port_udp)).await?;
+        let socket = Arc::new(socket);
+        let (send_shutdown_tx, send_shutdown_rx) = mpsc::channel(1);
+        let (recv_shutdown_tx, recv_shutdown_rx) = mpsc::channel(1);
+        let send_task = tokio::spawn(udp_client::run_send_task(
+            Arc::clone(&socket),
+            channel_id,
+            self_id,
+            udp_client::KEEPALIVE_INTERVAL,
+            send_shutdown_rx,
+            None,
+        ));
+        let recv_task = tokio::spawn(udp_client::run_recv_task(
+            Arc::clone(&socket),
+            self_id,
+            recv_shutdown_rx,
+            None,
+        ));
+        Ok(Self {
+            channel_id,
+            self_id,
+            socket,
+            capture_stream_thread: None,
+            playback_stream_thread: None,
+            stream_stop: Arc::new(AtomicBool::new(false)),
+            known_senders: Arc::new(AsyncMutex::new(HashSet::new())),
+            send_task: Some(send_task),
+            recv_task: Some(recv_task),
+            send_shutdown_tx,
+            recv_shutdown_tx,
+        })
+    }
+
+    /// Test-only handles to observe teardown after the session is gone.
+    #[cfg(test)]
+    pub fn probe(&self) -> SessionProbe {
+        SessionProbe {
+            stream_stop: Arc::clone(&self.stream_stop),
+            send_task: self.send_task.as_ref().expect("running session").abort_handle(),
+            recv_task: self.recv_task.as_ref().expect("running session").abort_handle(),
+        }
     }
 
     /// Task 3.6 [Req: JoinedChannel Dispatch — activates pipeline]. Seeds
@@ -208,22 +263,63 @@ impl VoiceSession {
     /// VoiceSession Lifecycle Shell requirement). Consumes `self` by value —
     /// handles cannot be reused after `stop()` (design.md D5).
     #[allow(dead_code)]
-    pub async fn stop(self) -> anyhow::Result<()> {
+    pub async fn stop(mut self) -> anyhow::Result<()> {
         let _ = self.send_shutdown_tx.send(()).await;
         let _ = self.recv_shutdown_tx.send(()).await;
 
-        self.send_task.await?;
-        self.recv_task.await?;
-
+        let send = self.send_task.take();
+        let recv = self.recv_task.take();
+        // The cpal threads are told to stop even if a task join fails below.
         self.stream_stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.capture_stream_thread {
+        if let Some(task) = send {
+            task.await?;
+        }
+        if let Some(task) = recv {
+            task.await?;
+        }
+
+        if let Some(handle) = self.capture_stream_thread.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.playback_stream_thread {
+        if let Some(handle) = self.playback_stream_thread.take() {
             let _ = handle.join();
         }
 
         Ok(())
+    }
+}
+
+/// A session dropped without `stop()` (a panicking or cancelled command, an
+/// overwritten slot) still stops the microphone, the speakers and both
+/// network tasks. Never blocks: the cpal threads see the flag and exit on
+/// their own within `STOP_POLL_INTERVAL`, and the tasks are aborted.
+impl Drop for VoiceSession {
+    fn drop(&mut self) {
+        self.stream_stop.store(true, Ordering::Relaxed);
+        if let Some(task) = self.send_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.recv_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Test-only view of a session's teardown signals.
+#[cfg(test)]
+pub struct SessionProbe {
+    pub stream_stop: Arc<AtomicBool>,
+    pub send_task: tokio::task::AbortHandle,
+    pub recv_task: tokio::task::AbortHandle,
+}
+
+#[cfg(test)]
+impl SessionProbe {
+    /// True once the stop flag is set and both network tasks have finished.
+    pub fn stopped(&self) -> bool {
+        self.stream_stop.load(Ordering::Relaxed)
+            && self.send_task.is_finished()
+            && self.recv_task.is_finished()
     }
 }
 
@@ -400,6 +496,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// S3: dropping a session without `stop()` still sets the cpal stop flag
+    /// (microphone and speakers exit their park loop) and ends both network
+    /// tasks.
+    #[tokio::test]
+    async fn dropping_a_session_without_stop_stops_audio_and_network_tasks() {
+        let node_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let node_port = node_socket.local_addr().unwrap().port();
+
+        let session = VoiceSession::start_without_audio("127.0.0.1", node_port, ChannelId::new(), UserId::new())
+            .await
+            .expect("a session without audio needs no hardware");
+        let probe = session.probe();
+        assert!(!probe.stopped(), "a fresh session is running");
+
+        drop(session);
+
+        for _ in 0..50 {
+            if probe.stopped() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(probe.stream_stop.load(Ordering::Relaxed), "drop must set the cpal stop flag");
+        assert!(probe.send_task.is_finished(), "drop must end the send task");
+        assert!(probe.recv_task.is_finished(), "drop must end the recv task");
+    }
+
+    /// PRESERVE: `stop()` still ends everything, and the later drop is harmless.
+    #[tokio::test]
+    async fn stop_still_tears_down_a_session_without_audio() {
+        let node_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let node_port = node_socket.local_addr().unwrap().port();
+        let session = VoiceSession::start_without_audio("127.0.0.1", node_port, ChannelId::new(), UserId::new())
+            .await
+            .unwrap();
+        let probe = session.probe();
+        tokio::time::timeout(Duration::from_secs(3), session.stop())
+            .await
+            .expect("stop() must not hang")
+            .expect("stop() must succeed");
+        assert!(probe.stopped());
     }
 
     // -----------------------------------------------------------------

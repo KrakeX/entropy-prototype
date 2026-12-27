@@ -1,7 +1,7 @@
 use entropy_protocol::e2e::E2eChannel;
 use entropy_protocol::messages::{ClientMessage, ErrorCode, HelloMessage, JoinedChannelMessage, ServerMessage};
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 use tokio::sync::{oneshot, Mutex};
 use crate::signaling::quic_client;
 use crate::state::{AppState, NodeConnection};
@@ -9,6 +9,9 @@ use crate::state::{AppState, NodeConnection};
 /// Tauri event emitted on the frontend once `ServerMessage::JoinedChannel`
 /// is dispatched (design.md D9).
 const EVENT_VOICE_JOINED: &str = "voice://joined";
+
+/// Evento emitido cuando el nodo cierra la conexión actual (no al desconectar a pedido).
+const EVENT_CONNECTION_CLOSED: &str = "connection://closed";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionInfo {
@@ -48,12 +51,42 @@ pub async fn connect_to_node<R: tauri::Runtime>(
     tls_cert_sha256: Option<String>,
 ) -> Result<ConnectionInfo, String> {
     tracing::info!("Connecting to node {}  udp={} quic={}", ip, port_udp, port_quic);
+    let _lifecycle = state.lifecycle.lock().await;
+
+    let session = state
+        .auth
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Inicia sesión antes de conectarte a un nodo".to_string())?;
+
+    // Conectarse a otro nodo cierra antes la conexión y la voz actuales.
+    if let Err(e) = teardown_connection(&state).await {
+        tracing::warn!(error = %e, "error cerrando la conexión anterior");
+    }
 
     // 1. Establecer conexión QUIC
     let connection = quic_client::connect(&ip, port_quic, tls_cert_sha256.as_deref())
         .await
         .map_err(|e| format!("No se pudo conectar al nodo: {e}"))?;
 
+    match handshake(&connection, &session).await {
+        Ok((send, recv, welcome)) => {
+            Ok(finish_connect(&state, app, connection, send, recv, welcome, &session, ip, port_udp, port_quic).await)
+        }
+        Err(e) => {
+            // Un handshake fallido no deja una conexión a medio abrir.
+            connection.close(0u32.into(), b"handshake_failed");
+            Err(e)
+        }
+    }
+}
+
+/// Abre el stream de señalización, envía Hello y espera Welcome.
+async fn handshake(
+    connection: &quinn::Connection,
+    session: &crate::commands::auth::AuthSession,
+) -> Result<(quinn::SendStream, quinn::RecvStream, entropy_protocol::messages::WelcomeMessage), String> {
     // 2. Abrir stream bidireccional de señalización
     let (mut send, mut recv) = connection
         .open_bi()
@@ -61,14 +94,7 @@ pub async fn connect_to_node<R: tauri::Runtime>(
         .map_err(|e| format!("Error abriendo stream de señalización: {e}"))?;
 
     // 3. Enviar Hello con la identidad de la sesión (token firmado por el BFF).
-    let session = state
-        .auth
-        .read()
-        .await
-        .clone()
-        .ok_or_else(|| "Inicia sesión antes de conectarte a un nodo".to_string())?;
     let user_id = session.user_id;
-    let my_token = session.token.clone();
     let hello = ClientMessage::Hello(HelloMessage {
         user_id,
         protocol_version: entropy_protocol::constants::PROTOCOL_VERSION,
@@ -78,12 +104,6 @@ pub async fn connect_to_node<R: tauri::Runtime>(
     quic_client::send_framed(&mut send, &hello)
         .await
         .map_err(|e| format!("Error enviando Hello: {e}"))?;
-
-    // Persistir el user_id EXACTO enviado en Hello: el SFU aprende la
-    // dirección UDP y excluye al emisor propio keyed por este id, así que
-    // una VoiceSession que generara uno nuevo rompería address-learning y
-    // self-echo exclusion en silencio (design.md Open Questions).
-    *state.self_user_id.write().await = Some(user_id);
 
     tracing::debug!(user_id = %user_id, "Hello enviado al nodo");
 
@@ -107,6 +127,30 @@ pub async fn connect_to_node<R: tauri::Runtime>(
             return Err(format!("Respuesta inesperada del nodo: {other:?}"));
         }
     };
+    Ok((send, recv, welcome))
+}
+
+/// Guarda la conexión ya establecida y arranca su loop de recepción.
+#[allow(clippy::too_many_arguments)]
+async fn finish_connect<R: tauri::Runtime>(
+    state: &AppState,
+    app: tauri::AppHandle<R>,
+    connection: quinn::Connection,
+    send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    welcome: entropy_protocol::messages::WelcomeMessage,
+    session: &crate::commands::auth::AuthSession,
+    ip: String,
+    port_udp: u16,
+    port_quic: u16,
+) -> ConnectionInfo {
+    let my_token = session.token.clone();
+
+    // Persistir el user_id EXACTO enviado en Hello: el SFU aprende la
+    // dirección UDP y excluye al emisor propio keyed por este id, así que
+    // una VoiceSession que generara uno nuevo rompería address-learning y
+    // self-echo exclusion en silencio (design.md Open Questions).
+    *state.self_user_id.write().await = Some(session.user_id);
 
     let node_id = welcome.node_id.to_string();
     tracing::info!(
@@ -133,12 +177,7 @@ pub async fn connect_to_node<R: tauri::Runtime>(
     // `Arc`s) se clonan aquí para que el join command pueda correlacionar
     // su `JoinedChannel` sin que este loop necesite un segundo lector.
     let pending_join = state.pending_join.clone();
-    // Clonado per task 3.4's instruction (D9's dispatch surface): no
-    // branch consumes it yet in this slice (join/dispatch/keepalive layer
-    // only) — ready for a future dispatch arm (e.g. tearing down the
-    // session on a server-initiated LeftChannel/Goodbye), out of Phase 3
-    // scope.
-    let _voice_session = state.voice_session.clone();
+    let stable_id = connection.stable_id();
     // Estado E2E y stream de envío: el loop responde el intercambio de claves.
     let e2e = state.e2e.clone();
     let quic_send = state.quic_send.clone();
@@ -166,40 +205,77 @@ pub async fn connect_to_node<R: tauri::Runtime>(
                 }
             }
         }
+        on_connection_lost(&app, stable_id).await;
     });
 
-    Ok(ConnectionInfo {
+    ConnectionInfo {
         node_id,
         ip,
         port_udp,
         port_quic,
         latency_ms: 0,
         encryption_status: "authenticated".to_string(),
-    })
+    }
+}
+
+/// El loop de recepción terminó: si su conexión sigue siendo la actual, limpia
+/// todo y avisa `connection://closed`. Si fue reemplazada o cerrada a pedido,
+/// no toca nada.
+async fn on_connection_lost<R: tauri::Runtime>(app: &tauri::AppHandle<R>, stable_id: usize) {
+    let state = app.state::<AppState>();
+    // Primero, sin el lock del ciclo de vida, hacer fallar al join que espera
+    // respuesta: así suelta el lock pronto y no hay deadlock. Con el lock de la
+    // conexión tomado, para no tocar el join de una conexión nueva.
+    {
+        let current = state.quic_connection.lock().await;
+        if current.as_ref().map(quinn::Connection::stable_id) != Some(stable_id) {
+            return;
+        }
+        drop(state.pending_join.lock().await.take());
+    }
+
+    let _lifecycle = state.lifecycle.lock().await;
+    let still_current =
+        state.quic_connection.lock().await.as_ref().map(quinn::Connection::stable_id) == Some(stable_id);
+    if !still_current {
+        return;
+    }
+    if let Err(e) = teardown_connection(&state).await {
+        tracing::warn!(error = %e, "error limpiando la conexión cerrada por el nodo");
+    }
+    if let Err(e) = app.emit(EVENT_CONNECTION_CLOSED, ()) {
+        tracing::warn!(error = %e, "failed to emit connection://closed event");
+    }
+}
+
+/// Cierre único de la conexión, usado por connect, disconnect, logout y el loop
+/// de recepción. El llamador ya tiene `state.lifecycle`. Detiene la voz y borra
+/// todo el estado de voz y de conexión; devuelve el error de la voz si lo hubo.
+pub(crate) async fn teardown_connection(state: &AppState) -> Result<(), String> {
+    let voice = crate::commands::channels::teardown_voice(state, true).await;
+
+    if let Some(mut send) = state.quic_send.lock().await.take() {
+        let _ = send.finish();
+    }
+    // El loop de recepción de esta conexión termina solo y, como ya no es la
+    // actual, no vuelve a limpiar.
+    if let Some(conn) = state.quic_connection.lock().await.take() {
+        conn.close(0u32.into(), b"client_disconnect");
+    }
+    *state.current_connection.write().await = None;
+    *state.self_user_id.write().await = None;
+    *state.pending_join.lock().await = None;
+    voice
 }
 
 /// Desconecta del nodo actual, libera recursos de voz y cierra la sesión QUIC.
 #[tauri::command]
 pub async fn disconnect(state: State<'_, AppState>) -> Result<(), String> {
     tracing::info!("Disconnecting from current node");
-
-    // Cerrar stream de envío
-    if let Some(mut send) = state.quic_send.lock().await.take() {
-        let _ = send.finish();
-    }
-
-    // Cerrar conexión QUIC (el background recv task terminará solo al detectar el cierre)
-    if let Some(conn) = state.quic_connection.lock().await.take() {
-        conn.close(0u32.into(), b"client_disconnect");
-    }
-
-    // Limpiar metadatos de conexión y claves del canal
-    *state.e2e.lock().unwrap() = None;
-    *state.current_connection.write().await = None;
-    *state.self_user_id.write().await = None;
-
+    let _lifecycle = state.lifecycle.lock().await;
+    let result = teardown_connection(&state).await;
     tracing::info!("Desconectado del nodo");
-    Ok(())
+    result
 }
 
 /// Devuelve el estado actual de la conexión al frontend.
@@ -483,12 +559,14 @@ mod tests {
             let _ = event_tx.send(event.payload().to_string());
         });
 
-        let (join_tx, join_rx) = oneshot::channel();
-        *app.state::<AppState>().pending_join.lock().await = Some(join_tx);
-
         connect_to_node(app.state::<AppState>(), handle, "127.0.0.1".to_string(), 0, node_addr.port(), None)
             .await
             .expect("connect_to_node must succeed against the fake node");
+
+        // Installed after connecting: connect clears any previous join state.
+        // The node sends JoinedChannel 150 ms after Welcome.
+        let (join_tx, join_rx) = oneshot::channel();
+        *app.state::<AppState>().pending_join.lock().await = Some(join_tx);
 
         let received = tokio::time::timeout(Duration::from_secs(5), join_rx)
             .await
@@ -506,5 +584,106 @@ mod tests {
 
         let _ = keep_alive_tx.send(());
         server_task.await.expect("fake node task must not panic");
+    }
+
+    // -----------------------------------------------------------------
+    // S3 — disconnect, reconnect and node-side close stop voice and clear
+    // every voice and connection field.
+    // -----------------------------------------------------------------
+
+    use crate::test_support::{
+        assert_no_connection_state, connect, eventually, join, make_test_app_without_audio, FakeNode,
+    };
+
+    async fn voice_probe(state: &AppState) -> crate::voice::session::SessionProbe {
+        state.voice_session.lock().await.as_ref().expect("a voice session").probe()
+    }
+
+    fn closed_events(app: &tauri::App<tauri::test::MockRuntime>) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = count.clone();
+        app.listen(EVENT_CONNECTION_CLOSED, move |_| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        count
+    }
+
+    #[tokio::test]
+    async fn disconnect_stops_voice_and_clears_all_state() {
+        let app = make_test_app_without_audio();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        join(&app, &mut side, ChannelId::new()).await;
+        let probe = voice_probe(&app.state::<AppState>()).await;
+
+        disconnect(app.state::<AppState>()).await.expect("disconnect");
+
+        assert!(probe.stopped(), "disconnect must stop the voice session");
+        assert_no_connection_state(&app.state::<AppState>()).await;
+        let status = get_connection_status(app.state::<AppState>()).await.unwrap();
+        assert!(!status.connected);
+        tokio::time::timeout(Duration::from_secs(2), side.conn.closed())
+            .await
+            .expect("the node must see the connection closed");
+    }
+
+    #[tokio::test]
+    async fn connecting_to_another_node_closes_the_previous_connection_and_voice() {
+        let app = make_test_app_without_audio();
+        let closed = closed_events(&app);
+        let (node1, node2) = (FakeNode::bind().await, FakeNode::bind().await);
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+        let mut side1 = connect(&app, &node1, port).await;
+        join(&app, &mut side1, ChannelId::new()).await;
+        let probe = voice_probe(&app.state::<AppState>()).await;
+
+        let _side2 = connect(&app, &node2, port).await;
+
+        tokio::time::timeout(Duration::from_secs(2), side1.conn.closed())
+            .await
+            .expect("the previous node must see its connection closed");
+        assert!(probe.stopped(), "reconnecting must stop the old voice session");
+        let state = app.state::<AppState>();
+        crate::test_support::assert_no_voice_state(&state).await;
+
+        // The old receive loop ends, but it must not tear down the new connection.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(get_connection_status(app.state::<AppState>()).await.unwrap().connected);
+        assert!(state.quic_send.lock().await.is_some());
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0, "a replaced connection is not a close");
+    }
+
+    #[tokio::test]
+    async fn node_close_cleans_up_and_emits_connection_closed() {
+        let app = make_test_app_without_audio();
+        let closed = closed_events(&app);
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        join(&app, &mut side, ChannelId::new()).await;
+        let probe = voice_probe(&app.state::<AppState>()).await;
+
+        side.conn.close(0u32.into(), b"node_shutdown");
+
+        assert!(
+            eventually(|| closed.load(std::sync::atomic::Ordering::SeqCst) == 1).await,
+            "connection://closed must be emitted once"
+        );
+        assert!(probe.stopped(), "a node-side close must stop the voice session");
+        assert_no_connection_state(&app.state::<AppState>()).await;
+    }
+
+    /// PRESERVE: a user-initiated disconnect is not reported as a node close.
+    #[tokio::test]
+    async fn disconnect_does_not_emit_connection_closed() {
+        let app = make_test_app_without_audio();
+        let closed = closed_events(&app);
+        let node = FakeNode::bind().await;
+        let _side = connect(&app, &node, 0).await;
+        disconnect(app.state::<AppState>()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

@@ -1,4 +1,7 @@
 import { textChannels } from "../data/mock.js";
+import { invoke } from "../utils/tauri.js";
+import { refresh as refreshConnection } from "./connection.svelte.js";
+import { resetVoiceState } from "./voiceJoin.svelte.js";
 
 export const app = $state({
   currentView: "welcome", // 'welcome' | 'channel'
@@ -9,6 +12,7 @@ export const app = $state({
   addServerTab: "public",
   memberPanelOpen: true,
   settingsOpen: false,
+  error: null, // error del backend al salir del servidor
 });
 
 export function enterServer(server) {
@@ -18,9 +22,21 @@ export function enterServer(server) {
   app.addServerPanel = false;
 }
 
-export function goBack() {
+/**
+ * Sale del servidor: desconecta del nodo (`disconnect`, que también corta la
+ * voz). Se vuelve igual a la bienvenida; un error del backend se muestra.
+ */
+export async function goBack() {
+  app.error = null;
+  try {
+    await invoke("disconnect", {}, null);
+  } catch (e) {
+    app.error = e?.message ?? String(e);
+  }
+  resetVoiceState();
   app.currentView = "welcome";
   app.currentServer = null;
+  await refreshConnection();
 }
 
 export function toggleCompetition() {

@@ -62,6 +62,9 @@
         {app.competitionMode ? "toggle_on" : "toggle_off"}
       </span>
     </div>
+    {#if app.error}
+      <span class="topbar-error" role="alert">{app.error}</span>
+    {/if}
     <div class="connection-indicator connection-{connection.status}">
       <span class="connection-dot"></span>
       <span class="connection-label">{statusLabel[connection.status]}</span>
@@ -221,6 +224,11 @@
     color: var(--error);
   }
 
+  .topbar-error {
+    font-family: var(--font-label);
+    font-size: 10px;
+    color: var(--error);
+  }
   .connection-indicator {
     display: flex;
     align-items: center;

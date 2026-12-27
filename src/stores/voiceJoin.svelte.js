@@ -12,7 +12,14 @@ export const voiceJoin = $state({
   channelName: null,
   channelInfo: null,
   error: null,
+  // Controles de voz: siempre el valor que devolvió el backend.
+  micMuted: false,
+  deafened: false,
+  // Error de mute/deafen/salir, para mostrarlo junto a los controles.
+  controlError: null,
 });
+
+let unlistenClosed = null;
 
 let unlistenJoined = null;
 
@@ -24,6 +31,8 @@ let unlistenJoined = null;
  * @param {string} name
  */
 export async function joinVoiceChannelByName(name) {
+  // Un solo join a la vez: el segundo no arranca mientras el primero sigue.
+  if (voiceJoin.status === "joining") return;
   voiceJoin.status = "joining";
   voiceJoin.channelName = name;
   voiceJoin.error = null;
@@ -41,7 +50,7 @@ export async function joinVoiceChannelByName(name) {
     voiceJoin.status = "joined";
   } catch (err) {
     voiceJoin.status = "error";
-    voiceJoin.error = typeof err === "string" ? err : String(err?.message ?? err);
+    voiceJoin.error = errorMessage(err);
   }
 }
 
@@ -52,10 +61,66 @@ export async function joinVoiceChannelByName(name) {
  * esta invocación local.
  */
 export async function listenForVoiceJoinedEvent() {
-  if (!isTauri() || unlistenJoined) return;
+  if (!isTauri()) return;
   const { listen } = await import("@tauri-apps/api/event");
-  unlistenJoined = await listen("voice://joined", (event) => {
-    voiceJoin.channelInfo = event.payload;
-    voiceJoin.status = "joined";
-  });
+  if (!unlistenJoined) {
+    unlistenJoined = await listen("voice://joined", (event) => {
+      voiceJoin.channelInfo = event.payload;
+      voiceJoin.status = "joined";
+    });
+  }
+  // Si el nodo cierra la conexión, el backend ya limpió la voz.
+  if (!unlistenClosed) {
+    unlistenClosed = await listen("connection://closed", () => resetVoiceState());
+  }
+}
+
+function errorMessage(err) {
+  return typeof err === "string" ? err : String(err?.message ?? err);
+}
+
+/** Vuelve al estado sin canal de voz (los toggles los conserva el backend). */
+export function resetVoiceState() {
+  voiceJoin.status = "idle";
+  voiceJoin.channelName = null;
+  voiceJoin.channelInfo = null;
+  voiceJoin.error = null;
+}
+
+/**
+ * Sale del canal de voz (`leave_voice_channel`). El backend limpia su estado
+ * aunque falle, así que la UI también se resetea; el error se muestra.
+ */
+export async function leaveVoiceChannel() {
+  voiceJoin.controlError = null;
+  try {
+    await invoke("leave_voice_channel", {}, null);
+  } catch (err) {
+    voiceJoin.controlError = errorMessage(err);
+  } finally {
+    resetVoiceState();
+  }
+}
+
+/**
+ * Alterna mute (`toggle_mute`) y muestra el valor que devolvió el backend.
+ * Fuera de Tauri el fallback alterna localmente, para la demo web.
+ */
+export async function toggleMute() {
+  voiceJoin.controlError = null;
+  try {
+    voiceJoin.micMuted = Boolean(await invoke("toggle_mute", {}, !voiceJoin.micMuted));
+  } catch (err) {
+    voiceJoin.controlError = errorMessage(err);
+  }
+}
+
+/** Alterna deafen (`toggle_deafen`); igual que `toggleMute`. */
+export async function toggleDeafen() {
+  voiceJoin.controlError = null;
+  try {
+    voiceJoin.deafened = Boolean(await invoke("toggle_deafen", {}, !voiceJoin.deafened));
+  } catch (err) {
+    voiceJoin.controlError = errorMessage(err);
+  }
 }

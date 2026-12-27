@@ -19,12 +19,18 @@ export async function invoke(command, args = {}, fallback = null) {
 }
 
 /**
- * Seam único para el estado de conexión: hoy simulado (mock), en el futuro
- * invocará un comando real de Tauri. Solo este punto debe reemplazarse
- * cuando exista transporte real — `connection.svelte.js` y la UI nunca
- * originan el estado directamente.
- * @returns {Promise<{status: string, source: string}>}
+ * Seam único para el estado de conexión: consulta `get_connection_status`
+ * (`connected: bool`) y lo traduce al estado de la UI. Un fallo del comando
+ * se muestra como desconectado, con el error. Fuera de Tauri (demo web) el
+ * estado simulado es conectado, para que el prototipo siga navegable.
+ * @returns {Promise<{status: string, source: string, error?: string}>}
  */
 export async function connectionStatus() {
-  return invoke("connection_status", {}, { status: "connected", source: "mock" });
+  if (!isTauri()) return { status: "connected", source: "mock" };
+  try {
+    const result = await invoke("get_connection_status", {});
+    return { status: result?.connected ? "connected" : "disconnected", source: "tauri" };
+  } catch (e) {
+    return { status: "disconnected", source: "tauri", error: e?.message ?? String(e) };
+  }
 }

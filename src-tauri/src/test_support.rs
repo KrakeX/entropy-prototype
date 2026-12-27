@@ -148,3 +148,141 @@ pub fn fake_auth_session() -> crate::commands::auth::AuthSession {
         bff_url: "http://localhost:0".into(),
     }
 }
+
+// ---------------------------------------------------------------------
+// Scripted session helpers (S3 lifecycle tests): the test body drives the
+// fake node's streams directly, next to the client commands.
+// ---------------------------------------------------------------------
+
+use entropy_protocol::messages::{ClientMessage, JoinedChannelMessage, ServerMessage, WelcomeMessage};
+use entropy_protocol::types::{ChannelId, ChannelType, NodeId, SessionId};
+use tauri::Manager;
+
+/// The node's side of one client connection, after Hello/Welcome.
+pub struct NodeSide {
+    pub conn: Connection,
+    pub send: SendStream,
+    pub recv: RecvStream,
+}
+
+impl NodeSide {
+    /// Next client message, or panics after `secs` seconds.
+    pub async fn next(&mut self, secs: u64) -> ClientMessage {
+        tokio::time::timeout(std::time::Duration::from_secs(secs), recv_framed(&mut self.recv))
+            .await
+            .expect("the client must send a message in time")
+    }
+
+    /// True if the client sends nothing for `millis`.
+    pub async fn silent_for(&mut self, millis: u64) -> bool {
+        let mut len_buf = [0u8; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_millis(millis),
+            self.recv.read_exact(&mut len_buf),
+        )
+        .await
+        .is_err()
+    }
+
+    pub async fn reply_joined(&mut self, channel_id: ChannelId) {
+        let joined = ServerMessage::JoinedChannel(JoinedChannelMessage {
+            channel_id,
+            channel_type: ChannelType::Voice,
+            existing_participants: vec![],
+        });
+        send_framed(&mut self.send, &joined).await;
+    }
+
+    /// Reads the client's `JoinChannel` and answers `JoinedChannel`.
+    pub async fn accept_join(&mut self) -> ChannelId {
+        match self.next(5).await {
+            ClientMessage::JoinChannel(m) => {
+                self.reply_joined(m.channel_id).await;
+                m.channel_id
+            }
+            other => panic!("expected JoinChannel, got {other:?}"),
+        }
+    }
+}
+
+impl FakeNode {
+    /// Accepts one connection and answers its Hello with a Welcome.
+    pub async fn handshake(&self) -> NodeSide {
+        let (conn, mut send, mut recv) = self.accept_bi().await;
+        let hello: ClientMessage = recv_framed(&mut recv).await;
+        assert!(matches!(hello, ClientMessage::Hello(_)), "first message must be Hello");
+        let welcome = ServerMessage::Welcome(WelcomeMessage {
+            node_id: NodeId::new(),
+            protocol_version: entropy_protocol::constants::PROTOCOL_VERSION,
+            session_id: SessionId::new(),
+            server_time: chrono::Utc::now(),
+        });
+        send_framed(&mut send, &welcome).await;
+        NodeSide { conn, send, recv }
+    }
+}
+
+/// A mock app whose voice sessions need no audio hardware.
+pub fn make_test_app_without_audio() -> tauri::App<tauri::test::MockRuntime> {
+    let app = make_test_app();
+    *app.state::<crate::state::AppState>().test_audio.lock().unwrap() =
+        crate::state::TestAudio::WithoutAudio;
+    app
+}
+
+/// Connects `app` to `node` (UDP voice goes to `udp_port`).
+pub async fn connect(app: &tauri::App<tauri::test::MockRuntime>, node: &FakeNode, udp_port: u16) -> NodeSide {
+    let handle = app.handle().clone();
+    let (result, side) = tokio::join!(
+        crate::commands::connection::connect_to_node(
+            app.state::<crate::state::AppState>(),
+            handle,
+            "127.0.0.1".to_string(),
+            udp_port,
+            node.addr.port(),
+            None,
+        ),
+        node.handshake(),
+    );
+    result.expect("connect_to_node must succeed against the fake node");
+    side
+}
+
+/// Joins `channel` with the node answering it.
+pub async fn join(app: &tauri::App<tauri::test::MockRuntime>, side: &mut NodeSide, channel: ChannelId) {
+    let (result, _) = tokio::join!(
+        crate::commands::channels::join_voice_channel(
+            app.state::<crate::state::AppState>(),
+            channel.to_string(),
+        ),
+        side.accept_join(),
+    );
+    result.expect("join must succeed");
+}
+
+/// Everything voice- and connection-related is empty.
+pub async fn assert_no_voice_state(state: &crate::state::AppState) {
+    assert!(state.voice_session.lock().await.is_none(), "no voice session");
+    assert!(state.e2e.lock().unwrap().is_none(), "no E2E keys");
+    assert!(state.current_voice_channel.read().await.is_none(), "no current voice channel");
+    assert!(state.pending_join.lock().await.is_none(), "no pending join");
+}
+
+pub async fn assert_no_connection_state(state: &crate::state::AppState) {
+    assert_no_voice_state(state).await;
+    assert!(state.quic_connection.lock().await.is_none(), "no QUIC connection");
+    assert!(state.quic_send.lock().await.is_none(), "no signaling stream");
+    assert!(state.current_connection.read().await.is_none(), "no connection metadata");
+    assert!(state.self_user_id.read().await.is_none(), "no self user id");
+}
+
+/// Polls `cond` for up to two seconds.
+pub async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..200 {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    cond()
+}

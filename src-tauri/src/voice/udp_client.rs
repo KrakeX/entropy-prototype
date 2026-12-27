@@ -87,8 +87,8 @@ pub fn seal_frame(
         channel_id,
         sender_id: self_id,
     };
-    let guard = e2e.lock().unwrap();
-    let channel = guard.as_ref()?;
+    let mut guard = e2e.lock().unwrap();
+    let channel = guard.as_mut()?;
     match channel.seal(&header, opus) {
         Ok(sealed) => Some(pack(&header, &sealed)),
         Err(e) => {

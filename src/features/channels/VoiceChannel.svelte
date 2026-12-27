@@ -14,7 +14,7 @@
   <button
     class="channel-item voice-channel-btn"
     on:click={() => joinVoiceChannelByName(vc.name)}
-    disabled={isThisChannel && voiceJoin.status === "joining"}
+    disabled={voiceJoin.status === "joining"}
   >
     <div class="channel-item-left">
       <span class="material-symbols-outlined" style="font-size:16px">volume_up</span>

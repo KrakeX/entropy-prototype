@@ -1,7 +1,13 @@
 <script>
   import { app, openSettings } from "../../stores/app.svelte.js";
   import { textChannels, voiceChannels } from "../../data/mock.js";
-  import { listenForVoiceJoinedEvent } from "../../stores/voiceJoin.svelte.js";
+  import {
+    voiceJoin,
+    listenForVoiceJoinedEvent,
+    leaveVoiceChannel,
+    toggleMute,
+    toggleDeafen,
+  } from "../../stores/voiceJoin.svelte.js";
   import VoiceChannel from "./VoiceChannel.svelte";
 
   // design.md D9: reflects a join confirmed by the node (`voice://joined`,
@@ -78,13 +84,43 @@
     >
       NUEVO SERVIDOR
     </button>
+    {#if voiceJoin.controlError}
+      <div class="voice-control-error" role="alert">{voiceJoin.controlError}</div>
+    {/if}
     <div class="user-controls-sm">
-      <button class="icon-btn" class:icon-btn-competition={app.competitionMode}>
-        <span class="material-symbols-outlined">mic</span>
+      <button
+        class="icon-btn"
+        class:icon-btn-competition={app.competitionMode}
+        aria-pressed={voiceJoin.micMuted}
+        aria-label={voiceJoin.micMuted ? "Activar micrófono" : "Silenciar micrófono"}
+        title={voiceJoin.micMuted ? "Activar micrófono" : "Silenciar micrófono"}
+        on:click={toggleMute}
+      >
+        <span class="material-symbols-outlined">{voiceJoin.micMuted ? "mic_off" : "mic"}</span>
       </button>
-      <button class="icon-btn" class:icon-btn-competition={app.competitionMode}>
-        <span class="material-symbols-outlined">volume_up</span>
+      <button
+        class="icon-btn"
+        class:icon-btn-competition={app.competitionMode}
+        aria-pressed={voiceJoin.deafened}
+        aria-label={voiceJoin.deafened ? "Activar audio" : "Silenciar audio"}
+        title={voiceJoin.deafened ? "Activar audio" : "Silenciar audio"}
+        on:click={toggleDeafen}
+      >
+        <span class="material-symbols-outlined">
+          {voiceJoin.deafened ? "volume_off" : "volume_up"}
+        </span>
       </button>
+      {#if voiceJoin.status === "joined"}
+        <button
+          class="icon-btn"
+          class:icon-btn-competition={app.competitionMode}
+          aria-label="Salir del canal de voz"
+          title="Salir del canal de voz"
+          on:click={leaveVoiceChannel}
+        >
+          <span class="material-symbols-outlined">call_end</span>
+        </button>
+      {/if}
       <button
         class="icon-btn"
         class:icon-btn-competition={app.competitionMode}
@@ -97,6 +133,11 @@
 </aside>
 
 <style>
+  .voice-control-error {
+    font-family: var(--font-label);
+    font-size: 10px;
+    color: var(--error);
+  }
   .sidebar {
     width: 280px;
     flex-shrink: 0;

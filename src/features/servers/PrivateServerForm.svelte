@@ -1,6 +1,8 @@
 <script>
   import { invoke } from "../../utils/tauri.js";
   import { app } from "../../stores/app.svelte.js";
+  import { refresh as refreshConnection } from "../../stores/connection.svelte.js";
+  import { resetVoiceState } from "../../stores/voiceJoin.svelte.js";
 
   let privateServerIP = $state("");
   let privateServerPort = $state("7700");
@@ -52,6 +54,9 @@
       connectError = e?.message ?? String(e);
     } finally {
       connecting = false;
+      // Conectar cierra la conexión y la voz anteriores en el backend.
+      resetVoiceState();
+      void refreshConnection();
     }
   }
 </script>

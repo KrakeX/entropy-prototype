@@ -4,7 +4,8 @@
 //! - `login`: genera una identidad X25519 nueva para esta sesión, la envía al BFF y
 //!   recibe un token firmado que certifica `user_id`, `username` y esa clave pública.
 //!   También descarga la clave pública del BFF para verificar los tokens de los demás.
-//! - `logout`: olvida la sesión local (el token expira solo en el BFF).
+//! - `logout`: cierra la voz y la conexión al nodo y olvida la sesión local (el token
+//!   expira solo en el BFF).
 //!
 //! La sesión vive en `AppState::auth`; `connect_to_node` la exige.
 
@@ -162,8 +163,11 @@ pub async fn login(
 
 #[tauri::command]
 pub async fn logout(state: State<'_, AppState>) -> Result<(), String> {
+    let _lifecycle = state.lifecycle.lock().await;
+    // Cerrar la sesión también cierra la voz y la conexión al nodo.
+    let result = crate::commands::connection::teardown_connection(&state).await;
     *state.auth.write().await = None;
-    Ok(())
+    result
 }
 
 #[tauri::command]
@@ -190,5 +194,28 @@ mod tests {
             resolve_bff_url(&state, Some("https://bff.entropy.example/".into())).unwrap(),
             "https://bff.entropy.example"
         );
+    }
+
+    /// S3: logout stops voice and clears the connection as well as the session.
+    #[tokio::test]
+    async fn logout_stops_voice_and_clears_connection_and_session() {
+        use crate::test_support::{assert_no_connection_state, connect, join, make_test_app_without_audio, FakeNode};
+        use tauri::Manager;
+        let app = make_test_app_without_audio();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        join(&app, &mut side, entropy_protocol::types::ChannelId::new()).await;
+        let state = app.state::<AppState>();
+        let probe = state.voice_session.lock().await.as_ref().unwrap().probe();
+
+        logout(app.state::<AppState>()).await.expect("logout");
+
+        assert!(probe.stopped(), "logout must stop the voice session");
+        assert_no_connection_state(&state).await;
+        assert!(state.auth.read().await.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), side.conn.closed())
+            .await
+            .expect("logout must close the node connection");
     }
 }

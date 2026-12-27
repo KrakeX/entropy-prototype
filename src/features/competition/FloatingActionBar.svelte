@@ -1,22 +1,42 @@
 <script>
-  // Botones de acción del modo competición
+  // Botones de acción del modo competición: muestran el estado que devolvió el backend.
+  import {
+    voiceJoin,
+    leaveVoiceChannel,
+    toggleMute,
+    toggleDeafen,
+  } from "../../stores/voiceJoin.svelte.js";
 </script>
 
 <div class="floating-bar">
-  <button class="float-btn float-btn-danger">
-    <span class="material-symbols-outlined">mic</span>
+  <button
+    class="float-btn float-btn-danger"
+    aria-pressed={voiceJoin.micMuted}
+    on:click={toggleMute}
+  >
+    <span class="material-symbols-outlined">{voiceJoin.micMuted ? "mic_off" : "mic"}</span>
     <span>MUTE</span>
   </button>
   <div class="float-divider"></div>
-  <button class="float-btn">
-    <span class="material-symbols-outlined">hearing_disabled</span>
+  <button class="float-btn" aria-pressed={voiceJoin.deafened} on:click={toggleDeafen}>
+    <span class="material-symbols-outlined">
+      {voiceJoin.deafened ? "hearing_disabled" : "hearing"}
+    </span>
     <span>DEAFEN</span>
   </button>
   <div class="float-divider"></div>
-  <button class="float-btn float-btn-disconnect">
+  <button
+    class="float-btn float-btn-disconnect"
+    disabled={voiceJoin.status !== "joined"}
+    title="Salir del canal de voz"
+    on:click={leaveVoiceChannel}
+  >
     <span class="material-symbols-outlined">call_end</span>
     <span>DISCONNECT</span>
   </button>
+  {#if voiceJoin.controlError}
+    <span class="float-error" role="alert">{voiceJoin.controlError}</span>
+  {/if}
 </div>
 
 <style>
@@ -63,6 +83,15 @@
   }
   .float-btn-disconnect:hover {
     background: rgba(255, 82, 82, 0.1);
+  }
+  .float-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  .float-error {
+    font-family: var(--font-label);
+    font-size: 10px;
+    color: var(--error);
   }
   .float-divider {
     width: 1px;

@@ -55,16 +55,30 @@ pub struct AppState {
     pub self_user_id: Arc<RwLock<Option<UserId>>>,
     /// Sesión de voz activa (None si no hay ninguna en curso). `Option` en
     /// lugar de un mapa: el cliente solo puede estar en un canal a la vez.
-    /// No leído aún fuera de tests — `join_voice_channel` lo escribe en
-    /// Phase 3 (S3, task 3.8).
-    #[allow(dead_code)]
     pub voice_session: Arc<Mutex<Option<crate::voice::session::VoiceSession>>>,
     /// Canal one-shot pendiente de resolución para el join en curso
     /// (correlaciona `ServerMessage::JoinedChannel` con el `join_voice_channel`
-    /// que lo espera, sin un segundo lector QUIC — design.md D9). No leído
-    /// aún fuera de tests — wired en Phase 3 (S3, tasks 3.4-3.7).
-    #[allow(dead_code)]
+    /// que lo espera, sin un segundo lector QUIC — design.md D9).
     pub pending_join: Arc<Mutex<Option<tokio::sync::oneshot::Sender<entropy_protocol::messages::JoinedChannelMessage>>>>,
+    /// Serializa join, leave, connect, disconnect y logout: cada uno lo toma al
+    /// empezar y lo suelta al terminar, así nunca se intercalan. Orden de locks:
+    /// siempre este primero; los demás campos se toman de a uno y por poco tiempo.
+    pub lifecycle: Arc<Mutex<()>>,
+    /// Solo en tests: cómo arranca `join_voice_channel` la sesión de voz.
+    #[cfg(test)]
+    pub test_audio: std::sync::Mutex<TestAudio>,
+    /// Solo en tests: secuencia de pasos del ciclo de vida, para verificar el orden.
+    #[cfg(test)]
+    pub trace_log: std::sync::Mutex<Vec<String>>,
+}
+
+/// Solo en tests: sesión de voz real (cpal), sin hardware de audio, o un fallo.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestAudio {
+    Real,
+    WithoutAudio,
+    Fail,
 }
 
 impl AppState {
@@ -83,7 +97,19 @@ impl AppState {
             self_user_id: Arc::new(RwLock::new(None)),
             voice_session: Arc::new(Mutex::new(None)),
             pending_join: Arc::new(Mutex::new(None)),
+            lifecycle: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            test_audio: std::sync::Mutex::new(TestAudio::Real),
+            #[cfg(test)]
+            trace_log: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Registra un paso del ciclo de vida (solo en tests; no hace nada en producción).
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(crate) fn trace(&self, event: impl FnOnce() -> String) {
+        #[cfg(test)]
+        self.trace_log.lock().unwrap().push(event());
     }
 }
 
