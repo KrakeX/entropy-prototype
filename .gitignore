@@ -33,3 +33,4 @@ CLAUDE.md
 # CodeGraph
 .codegraph/
 mediciones/
+.vitest/

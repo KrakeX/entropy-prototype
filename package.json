@@ -1,23 +1,36 @@
 {
   "name": "entropy-desktop-app",
-  "private": true,
   "version": "0.0.0",
+  "private": true,
   "author": "Pablo Durán Celis <duran.pablo.c@gmail.com>",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview",
-    "test": "vitest run"
+    "dev": "vp dev",
+    "build": "vp build",
+    "preview": "vp preview",
+    "test": "vp test run",
+    "prepare": "vp config"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.10.1"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.0.0",
     "@tauri-apps/cli": "^2",
     "svelte": "^5.55.1",
-    "vite": "^8.0.4",
-    "vitest": "^4.1.10"
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
   },
-  "dependencies": {
-    "@tauri-apps/api": "^2.10.1"
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "10.34.10",
+      "onFail": "download"
+    },
+    "runtime": {
+      "name": "node",
+      "version": "26.15.1",
+      "onFail": "download"
+    }
   }
 }
