@@ -1,18 +1,18 @@
-import { connectionStatus } from '../utils/tauri.js';
+import { connectionStatus } from "../utils/tauri.js";
 
 /**
  * Tabla de transiciones legales del estado de conexión.
  * Cada estado mapea a la lista de estados a los que puede transicionar.
  */
 export const LEGAL_TRANSITIONS = {
-  connecting: ['connected', 'disconnected', 'offline'],
-  connected: ['reconnecting', 'disconnected'],
-  reconnecting: ['connected', 'disconnected', 'offline'],
-  disconnected: ['reconnecting', 'connecting'],
-  offline: ['reconnecting', 'connecting'],
+  connecting: ["connected", "disconnected", "offline"],
+  connected: ["reconnecting", "disconnected"],
+  reconnecting: ["connected", "disconnected", "offline"],
+  disconnected: ["reconnecting", "connecting"],
+  offline: ["reconnecting", "connecting"],
 };
 
-export const connection = $state({ status: 'connecting' });
+export const connection = $state({ status: "connecting" });
 
 /**
  * Aplica una transición de estado si es legal según `LEGAL_TRANSITIONS`.
@@ -31,10 +31,10 @@ export function _transition(next) {
  * consultando el seam único en `tauri.js`.
  */
 export function start() {
-  connection.status = 'connecting';
+  connection.status = "connecting";
   setTimeout(async () => {
     const result = await connectionStatus();
-    _transition(result?.status === 'connected' ? 'connected' : 'disconnected');
+    _transition(result?.status === "connected" ? "connected" : "disconnected");
   }, 0);
 }
 
@@ -43,9 +43,9 @@ export function start() {
  * y luego consulta el seam para resolver a connected.
  */
 export function reconnect() {
-  _transition('reconnecting');
+  _transition("reconnecting");
   setTimeout(async () => {
     const result = await connectionStatus();
-    _transition(result?.status === 'connected' ? 'connected' : 'disconnected');
+    _transition(result?.status === "connected" ? "connected" : "disconnected");
   }, 0);
 }

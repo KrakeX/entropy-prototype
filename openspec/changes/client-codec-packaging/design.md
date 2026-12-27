@@ -3,7 +3,7 @@
 Implements proposal `sdd/client-codec-packaging/proposal` (engram #470) on evidence
 `sdd/client-codec-packaging/research` rev 2 (#465). Designs **within** the validated client
 voice design #32 (`sdd/voice-mvp-client/design`), except where verified crate facts override it
-(see *Supersedes #32*). Scope is the codec dependency and the macOS entitlement wiring only.
+(see _Supersedes #32_). Scope is the codec dependency and the macOS entitlement wiring only.
 
 **Corrected 2026-09-15 by D0 result (engram #483):** two of the three originally assumed API gaps (no bitrate control, no PLC entry point) did not exist as stated — see the "D0 result" section below.
 
@@ -28,7 +28,7 @@ Both types are **`Send + Sync`**, so they live inside `tokio::spawn`ed tasks wit
 dedicated-thread topology change. **Audio is `f32` only — the crate exposes no `i16` API.**
 
 **Documentation caveat, applied throughout.** docs.rs reports **1.68% of the crate documented**.
-Absence from the documented surface is *not* proof of absence in the code. Every "not visible"
+Absence from the documented surface is _not_ proof of absence in the code. Every "not visible"
 statement below means exactly that and nothing stronger.
 
 **Verified precondition (clear).** #32's Phase 0 blocker is satisfied on disk: `entropy-protocol`
@@ -49,16 +49,17 @@ This also resolves the encoder-side rate-control question (D2): `OpusEncoder::bi
 ## Architecture Decisions
 
 ### D1 — `opus-rs` behind an adapter
+
 `src-tauri/src/voice/codec.rs` is the only module naming `opus-rs` types. Pin `opus-rs = "=0.1.33"`.
 
-| Option | Tradeoff | Decision |
-|---|---|---|
-| Adapter module | One file absorbs pre-1.0 churn and a possible `unsafe-libopus` swap | **Chosen** |
-| Call `opus-rs` directly from tasks | Spreads a 1.68%-documented pre-1.0 API across 3 call sites | Rejected |
-| `unsafe-libopus` | Demonstrated IETF-vector conformance; unmaintained ~22 months | Named fallback (D0 B/C) |
+| Option                             | Tradeoff                                                            | Decision                |
+| ---------------------------------- | ------------------------------------------------------------------- | ----------------------- |
+| Adapter module                     | One file absorbs pre-1.0 churn and a possible `unsafe-libopus` swap | **Chosen**              |
+| Call `opus-rs` directly from tasks | Spreads a 1.68%-documented pre-1.0 API across 3 call sites          | Rejected                |
+| `unsafe-libopus`                   | Demonstrated IETF-vector conformance; unmaintained ~22 months       | Named fallback (D0 B/C) |
 
-The exact-equals pin is doubly load-bearing: 0.1.33 is the release that *hardened decoder panic
-surfaces* (research S9), so pinning lower reintroduces known panics on malformed input.
+The exact-equals pin is doubly load-bearing: 0.1.33 is the release that _hardened decoder panic
+surfaces_ (research S9), so pinning lower reintroduces known panics on malformed input.
 
 **Error mapping.** Constructors and both hot-path calls return `Result<_, &'static str>`.
 `&'static str` does **not** implement `std::error::Error`, so `?` cannot convert it into
@@ -68,6 +69,7 @@ crosses the adapter boundary; callers only ever see `anyhow::Error`. (`thiserror
 dependency if a typed `CodecError` is later preferred; not needed for the MVP.)
 
 ### D2 — Fixed parameters, using `bitrate_bps` for real rate control
+
 `OpusEncoder::new(48_000, 1, Application::Voip)`; `OpusDecoder::new(48_000, 1)`;
 `frame_size = 960` (20 ms mono @ 48 kHz).
 
@@ -84,15 +86,16 @@ dependency if a typed `CodecError` is later preferred; not needed for the MVP.)
   required at 48 kHz mono voice and changing it would alter decoder behavior D0 characterized.
 
 ### D3 — Loss handling: concealment via TOC-only decode, never FEC
-FEC is unusable end-to-end (D0 result: decoder can't consume it), so `decode_fec` is never requested and **no code path may imply recovery**. `conceal()` calls `decode()` with a synthesized 1-byte TOC-only packet (the last received frame's TOC byte) — confirmed by D0 to dispatch real SILK/CELT concealment, not an empty-slice call. Gap handling is **gap-triggered, not timer-triggered**: a gap is noticed when a *later* packet arrives with `delta > 1` — no fourth task and no per-sender playout clock.
 
-| Condition | Action | Counter |
-|---|---|---|
-| `delta == 1` | decode normally | `frames_received` |
-| `delta > 1`, `consecutive_concealed < 3` | one `conceal()` per missing frame → 960-sample f32 frame | `frames_concealed` |
-| `consecutive_concealed >= 3` | 960 samples of silence, resync `highest_seen` to the arriving packet | `frames_gap_silenced` |
-| decode fails / `conceal()` unavailable | treat as lost: conceal, else silence; never tear down the session | `frames_decode_failed` |
-| late beyond `REORDER_WINDOW` | drop, touch no decoder state (#32 unchanged) | `frames_late_dropped` |
+FEC is unusable end-to-end (D0 result: decoder can't consume it), so `decode_fec` is never requested and **no code path may imply recovery**. `conceal()` calls `decode()` with a synthesized 1-byte TOC-only packet (the last received frame's TOC byte) — confirmed by D0 to dispatch real SILK/CELT concealment, not an empty-slice call. Gap handling is **gap-triggered, not timer-triggered**: a gap is noticed when a _later_ packet arrives with `delta > 1` — no fourth task and no per-sender playout clock.
+
+| Condition                                | Action                                                               | Counter                |
+| ---------------------------------------- | -------------------------------------------------------------------- | ---------------------- |
+| `delta == 1`                             | decode normally                                                      | `frames_received`      |
+| `delta > 1`, `consecutive_concealed < 3` | one `conceal()` per missing frame → 960-sample f32 frame             | `frames_concealed`     |
+| `consecutive_concealed >= 3`             | 960 samples of silence, resync `highest_seen` to the arriving packet | `frames_gap_silenced`  |
+| decode fails / `conceal()` unavailable   | treat as lost: conceal, else silence; never tear down the session    | `frames_decode_failed` |
+| late beyond `REORDER_WINDOW`             | drop, touch no decoder state (#32 unchanged)                         | `frames_late_dropped`  |
 
 D0 confirmed outcome A (concealment works), so the `Conceal` row is expected to fire on nearly every gap; `frames_gap_silenced` should stay near zero in normal operation, and rising counts are the signal that concealment is failing in production.
 
@@ -109,22 +112,24 @@ jitter-buffer depth as loss compensation — that rejection stands and is not re
 interval branch **already present** in #32's `select!` — no new timer, no new task.
 
 ### D4 — A decoder panic degrades to eviction, never to a dead session
+
 Packets are attacker-influenced (`sender_id` is unauthenticated per #32's accepted risk) and 0.1.33
-only *hardened* panic surfaces rather than proving their absence. Each per-packet decode runs inside
+only _hardened_ panic surfaces rather than proving their absence. Each per-packet decode runs inside
 `catch_unwind(AssertUnwindSafe(..))`; on panic the task evicts that sender's map entry and continues.
 #32's lazy per-sender creation with fresh jitter state already handles the recreate, so this reuses
 existing lifecycle machinery. Without it, one malformed packet kills the recv task and voice dies
 silently. This also contains D0 outcome C.
 
 ### D5 — Entitlement vs Info.plist: two files, two mechanisms
+
 This is the precision the fix depends on.
 
-| Key | File | Consumed by | Purpose |
-|---|---|---|---|
-| `com.apple.security.device.audio-input` | `src-tauri/Entitlements.plist` | `codesign` | Fixes silent TCC mic denial |
-| `com.apple.security.cs.allow-jit` | `src-tauri/Entitlements.plist` | `codesign` | WebView JS JIT |
-| `com.apple.security.cs.allow-unsigned-executable-memory` | `src-tauri/Entitlements.plist` | `codesign` | WebView |
-| `NSMicrophoneUsageDescription` | `src-tauri/Info.plist` | bundler → `Contents/Info.plist` | **Not an entitlement** — prompt text |
+| Key                                                      | File                           | Consumed by                     | Purpose                              |
+| -------------------------------------------------------- | ------------------------------ | ------------------------------- | ------------------------------------ |
+| `com.apple.security.device.audio-input`                  | `src-tauri/Entitlements.plist` | `codesign`                      | Fixes silent TCC mic denial          |
+| `com.apple.security.cs.allow-jit`                        | `src-tauri/Entitlements.plist` | `codesign`                      | WebView JS JIT                       |
+| `com.apple.security.cs.allow-unsigned-executable-memory` | `src-tauri/Entitlements.plist` | `codesign`                      | WebView                              |
+| `NSMicrophoneUsageDescription`                           | `src-tauri/Info.plist`         | bundler → `Contents/Info.plist` | **Not an entitlement** — prompt text |
 
 `tauri.conf.json > bundle > macOS` gains `entitlements: "Entitlements.plist"` and
 `minimumSystemVersion: "10.15"` (Tauri 2's own floor, pinned explicitly rather than inherited).
@@ -136,10 +141,10 @@ Info.plist merge mechanism against the pinned Tauri 2 version before implementin
 
 `opus-rs` has no `i16` API, so #32's i16 decision is overridden **by evidence, not by preference**.
 
-| #32 decision | Replacement | Why |
-|---|---|---|
-| `decode(..) -> Vec<i16>` | `f32` | The crate offers nothing else |
-| ringbuf of `960 i16` | ringbuf of `960 f32` | 3840 B/frame vs 1920 B; 10 frames = 38 KB, trivial |
+| #32 decision                   | Replacement                               | Why                                                                          |
+| ------------------------------ | ----------------------------------------- | ---------------------------------------------------------------------------- |
+| `decode(..) -> Vec<i16>`       | `f32`                                     | The crate offers nothing else                                                |
+| ringbuf of `960 i16`           | ringbuf of `960 f32`                      | 3840 B/frame vs 1920 B; 10 frames = 38 KB, trivial                           |
 | mixer sums `i32`, clamps `i16` | mixer sums `f32`, clamps to `[-1.0, 1.0]` | Same reviewed semantics — sum then hard-clip — in a different numeric domain |
 
 **Chosen: an f32 mixer end-to-end**, with the single conversion pushed to the cpal device boundary,
@@ -168,13 +173,13 @@ UDP → [recv+decode+mix task, tokio::select!]
 
 ## File Changes
 
-| File | Action | Description |
-|---|---|---|
-| `src-tauri/Cargo.toml` | Modify | Replace commented `audiopus` (L28) with `opus-rs = "=0.1.33"` |
+| File                           | Action | Description                                                      |
+| ------------------------------ | ------ | ---------------------------------------------------------------- |
+| `src-tauri/Cargo.toml`         | Modify | Replace commented `audiopus` (L28) with `opus-rs = "=0.1.33"`    |
 | `src-tauri/src/voice/codec.rs` | Modify | Adapter + pure `plan_frame`; replaces `todo!()` stubs, keeps f32 |
-| `src-tauri/Entitlements.plist` | Create | 3 code-signature entitlements (D5) |
-| `src-tauri/Info.plist` | Create | `NSMicrophoneUsageDescription` only |
-| `src-tauri/tauri.conf.json` | Modify | Add `bundle.macOS.{entitlements,minimumSystemVersion}` |
+| `src-tauri/Entitlements.plist` | Create | 3 code-signature entitlements (D5)                               |
+| `src-tauri/Info.plist`         | Create | `NSMicrophoneUsageDescription` only                              |
+| `src-tauri/tauri.conf.json`    | Modify | Add `bundle.macOS.{entitlements,minimumSystemVersion}`           |
 
 ## Interfaces
 
@@ -215,20 +220,20 @@ pub fn plan_frame(delta: i32, consecutive_concealed: u32) -> FrameAction;
 Design #32 carries a **user-approved Strict-TDD exception**: cpal I/O paths are manual/smoke-tested
 for the MVP while pure functions keep automated tests. That exception is inherited unchanged.
 
-| Tier | What | How |
-|---|---|---|
-| **D0 characterization** | `decode(&[], 960, &mut out)` → conceals / errors / panics | One-off experiment, then frozen as a regression test asserting the observed behavior |
-| Automated (`cargo test`) | f32 encode→decode round-trip at fixed params (RMS tolerance, not bit-exact — lossy codec) | unit |
-| Automated | `MAX_ENCODED_BYTES <= MAX_VOICE_PACKET_SIZE - encoded_len()`, derived not literal | unit |
-| Automated | decode rejects results `!= 960` samples, and oversized frames error rather than overrun | unit |
-| Automated | `plan_frame` gap/cap/resync table, incl. wraparound and per-sender reset | pure table test |
-| Automated | counters increment exactly once per classified frame | unit |
-| Automated | adapter surfaces `anyhow::Error`, never `&'static str` | compile-level + unit |
-| Local bundle check | `plutil -p Entropy.app/Contents/Info.plist` shows `NSMicrophoneUsageDescription`; `codesign -d --entitlements - Entropy.app` shows `device.audio-input` | macOS-only build, **no Developer ID needed** (ad-hoc signature) |
-| **Deferred** | TCC prompt actually appears and audio is actually captured under hardened runtime + notarization | Requires Apple Developer ID — **out of scope**; release gate on the first signed build |
-| Manual/smoke | real mic → encode → decode → speaker | #32 exception, unchanged |
+| Tier                     | What                                                                                                                                                    | How                                                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| **D0 characterization**  | `decode(&[], 960, &mut out)` → conceals / errors / panics                                                                                               | One-off experiment, then frozen as a regression test asserting the observed behavior   |
+| Automated (`cargo test`) | f32 encode→decode round-trip at fixed params (RMS tolerance, not bit-exact — lossy codec)                                                               | unit                                                                                   |
+| Automated                | `MAX_ENCODED_BYTES <= MAX_VOICE_PACKET_SIZE - encoded_len()`, derived not literal                                                                       | unit                                                                                   |
+| Automated                | decode rejects results `!= 960` samples, and oversized frames error rather than overrun                                                                 | unit                                                                                   |
+| Automated                | `plan_frame` gap/cap/resync table, incl. wraparound and per-sender reset                                                                                | pure table test                                                                        |
+| Automated                | counters increment exactly once per classified frame                                                                                                    | unit                                                                                   |
+| Automated                | adapter surfaces `anyhow::Error`, never `&'static str`                                                                                                  | compile-level + unit                                                                   |
+| Local bundle check       | `plutil -p Entropy.app/Contents/Info.plist` shows `NSMicrophoneUsageDescription`; `codesign -d --entitlements - Entropy.app` shows `device.audio-input` | macOS-only build, **no Developer ID needed** (ad-hoc signature)                        |
+| **Deferred**             | TCC prompt actually appears and audio is actually captured under hardened runtime + notarization                                                        | Requires Apple Developer ID — **out of scope**; release gate on the first signed build |
+| Manual/smoke             | real mic → encode → decode → speaker                                                                                                                    | #32 exception, unchanged                                                               |
 
-Entitlement *presence* is verifiable locally today; only its *effect* is deferred. Do not invent a
+Entitlement _presence_ is verifiable locally today; only its _effect_ is deferred. Do not invent a
 test for the deferred tier.
 
 **Build note.** `tauri.conf.json` has `targets: "all"` with `bundle.icon: []`, which panics the
@@ -237,7 +242,7 @@ Linux AppImage stage (research C10). Run the bundle check with a macOS-only targ
 
 ## Tension with design #32
 
-1. **PCM sample type — resolved against #32 by evidence.** See *Supersedes #32*. The crate is f32
+1. **PCM sample type — resolved against #32 by evidence.** See _Supersedes #32_. The crate is f32
    only; #32's i16 ringbuf/mixer must be amended. This is the one decision of #32's that this
    change overrides, and it does so because the alternative does not exist, not because the
    reasoning was weak.

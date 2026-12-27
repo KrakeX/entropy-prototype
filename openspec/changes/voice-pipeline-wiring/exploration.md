@@ -2,13 +2,15 @@
 name: sdd/voice-pipeline-wiring/explore
 project: entropy-desktop-app
 ---
+
 # Exploration: voice-pipeline-wiring — wire mic→encode→UDP→SFU→UDP→decode→speaker + channel-name resolution + UI trigger, to reach a live two-device voice call
 
 Scope discipline: this exploration is scoped ONLY to what blocks the acceptance goal (engram #501, entropy-architecture): two separate physical home devices connect to a running entropy-server-nodes shard, join the same NAMED channel, hold a live two-way conversation. Auth/session-security (#28) is explicitly deferred and NOT a blocker. Reconnection resilience, multi-channel UI polish, and anything beyond first-call-works are out of scope.
 
 ## Current State (all verified by reading the actual files on 2026-09-15, not just the prior gap-analysis)
 
-**Client voice/*.rs — confirmed still stubs**, unchanged from the gap analysis:
+**Client voice/\*.rs — confirmed still stubs**, unchanged from the gap analysis:
+
 - `src-tauri/src/voice/capture.rs` — `start_capture`/`stop_capture` both `todo!()`. No cpal usage at all.
 - `src-tauri/src/voice/playback.rs` — `start_playback` `todo!()`. No cpal usage.
 - `src-tauri/src/voice/udp_client.rs` — `send_voice_packet`/`recv_voice_packet` both `todo!()`. Doc comment still describes a STALE wire format `[4B peer_id][4B seq][opus_payload_cifrado]` that contradicts the frozen real contract (see below) — a hazard already flagged by design #32/#473, not yet cleaned up.
@@ -16,6 +18,7 @@ Scope discipline: this exploration is scoped ONLY to what blocks the acceptance 
 - `src-tauri/src/voice/codec.rs` — **NOT a stub, real and verified green** (`client-codec-packaging`, engram #473/#477): `VoiceEncoder`/`VoiceDecoder` wrap `opus_rs` (pinned `=0.1.33`), f32 samples, 48kHz/mono/20ms/64kbps (bitrate set via the real `encoder.bitrate_bps` field, not a buffer-size hack), `encode`/`decode`/`conceal()` all implemented, `MAX_ENCODED_BYTES = 1338` (= full wire budget, derived from `entropy_protocol::voice::VoiceHeader::encoded_len()`, never hardcoded), D0 resolved (PLC IS invocable via a synthesized 1-byte TOC-only packet, not a truly-empty slice — `conceal()` already implements this). 15/15 tests green. This module is a given dependency; nothing here needs touching.
 
 **Client command/state layer:**
+
 - `commands/channels.rs::join_voice_channel(channel_id: String) -> Result<ChannelInfo, String>` — body is literally `Err("not implemented".to_string())`. Zero real logic.
 - `commands/audio.rs::start_voice`/`stop_voice` — also both `Err("not implemented")`.
 - `join_voice_channel` (and `start_voice`/`stop_voice`) ARE registered in `lib.rs`'s `tauri::generate_handler!`, so they're callable from the frontend — but grep across all of `src/**/*.svelte,*.js` for `invoke(` shows only 3 real call sites: `connect_to_node` (`PrivateServerForm.svelte`), `fetch_server_list` (`ServerListSidebar.svelte`), and a mock `connection_status`. **`join_voice_channel` has zero UI callers, confirmed.**
@@ -24,10 +27,12 @@ Scope discipline: this exploration is scoped ONLY to what blocks the acceptance 
 - `state.rs` defines `pub type ChannelId = String;` — a **local String alias**, distinct from and not convertible-by-parsing-a-UUID-string-only from `entropy_protocol::types::ChannelId` (a UUID newtype). This alias will need to interoperate with whatever channel-naming resolution is chosen (see below) — a plain `FromStr`/UUID-parse assumption would be wrong if the resolution scheme is name-based.
 
 **Client UI:**
+
 - `ChannelSidebar.svelte` and `VoiceChannel.svelte` render exclusively from `src/data/mock.js`'s hardcoded `voiceChannels = [{id:'v1',name:'Competitivo',users:[...fake...]}, ...]`. `VoiceChannel.svelte` has **no `on:click`/`onclick` handler at all** — clicking a voice channel in the sidebar does literally nothing. No component anywhere calls `join_voice_channel`.
 - `PrivateServerForm.svelte` → `connect_to_node` → `commands/connection.rs` → `signaling/quic_client.rs` QUIC handshake (Hello/Welcome) is real, tested by hand, and sets `app.currentServer`/`app.currentView='channel'` on success. This part of the acceptance path already works.
 
 **Server side (entropy-server-nodes) — re-verified, essentially ready, no gaps that block the 2-device goal:**
+
 - `crates/entropy-node/src/config.rs` defaults: `sfu.listen_addr = "0.0.0.0:7700"` (UDP voice), `signaling.listen_addr = "0.0.0.0:7701"` (QUIC), confirmed still binding on all interfaces, not localhost-only — this is what makes the "not localhost, real home devices" goal reachable at all.
 - `crates/entropy-node/src/sfu/channel_manager.rs::join()` — **auto-creates the channel on first join** (`if !channels.contains_key(&channel_id) { ...insert...}`), no separate "create channel" step or admin action needed. Two clients calling `JoinChannel{channel_id: X}` with the same `X` land in the same channel with no server-side setup.
 - `crates/entropy-node/src/sfu/voice_router.rs` — real blind-relay UDP SFU: parses only the header (`channel_id`, `sender_id`), learns/refreshes each sender's real UDP address from `src_addr` on every inbound packet (`update_participant_addr`), fans out byte-identical packets to every OTHER learned participant in the channel (`get_forward_targets` excludes the sender). **A participant with `udp_addr = None` (i.e., who has never sent a UDP packet) is silently excluded from the forward set** — confirmed by test `get_forward_targets_skips_none_addr_target`. This is why design #32's "send a silence packet immediately on join, before waiting for real mic audio" bootstrapping step is load-bearing, not optional: without an initial outbound packet from each peer, the SFU never learns that peer's address and nothing gets forwarded to them even if the OTHER peer is sending fine.
@@ -39,6 +44,7 @@ Scope discipline: this exploration is scoped ONLY to what blocks the acceptance 
 **Dependency coupling (important for the naming decision below):** `entropy-desktop-app/src-tauri/Cargo.toml` has `entropy-protocol = { path = "../../entropy-server-nodes/crates/entropy-protocol" }` — a direct path dependency on the sibling repo's crate. Any protocol-level change (e.g. adding a `name` field or a new message variant) is consumed by the client immediately on next build with no publishing/versioning step; this makes a small cross-repo protocol change cheap to prototype, but it does mean a change here is really two repos' concern, not one.
 
 ## Affected Areas
+
 - `src-tauri/src/voice/capture.rs`, `playback.rs`, `udp_client.rs`, `mixer.rs` — need real implementations per design #32/#473 (cpal capture/playback threads, UDP send/recv tasks, per-sender decode+mix). `codec.rs` is a given, do not touch.
 - `src-tauri/src/voice/mod.rs` — needs a new `session.rs` (or equivalent) for the `VoiceSession` orchestration shell design #32 specifies; currently only re-exports the five existing submodules.
 - `src-tauri/src/commands/channels.rs::join_voice_channel` — needs real logic: resolve channel name→`ChannelId`, send `ClientMessage::JoinChannel` over the existing `quic_send`, await/dispatch the `JoinedChannel` reply, start a `VoiceSession`.
@@ -82,11 +88,12 @@ Note: the target architecture itself is **not open** — design #32 (validated, 
 
 ## Recommendation
 
-- **Naming**: Approach 1 (client-side UUID v5 derivation) for this milestone. It closes the acceptance-goal gap with zero cross-repo protocol change and is trivially testable as a pure function. Approach 3 (manual UUID paste) is a reasonable *interim smoke-test step inside the same change* if the team wants to validate the raw pipeline before finishing the name-derivation UI, but should not be the final state. Approach 2 (server-side name registry) is the right long-term direction and should be flagged as a named, explicitly-deferred follow-up — not built now, since it's materially larger than the goal requires and the goal is silent on discovery/listing.
+- **Naming**: Approach 1 (client-side UUID v5 derivation) for this milestone. It closes the acceptance-goal gap with zero cross-repo protocol change and is trivially testable as a pure function. Approach 3 (manual UUID paste) is a reasonable _interim smoke-test step inside the same change_ if the team wants to validate the raw pipeline before finishing the name-derivation UI, but should not be the final state. Approach 2 (server-side name registry) is the right long-term direction and should be flagged as a named, explicitly-deferred follow-up — not built now, since it's materially larger than the goal requires and the goal is silent on discovery/listing.
 - **Pipeline sequencing**: Approach 2 (thinnest working slice first, jitter-buffer/GC/PLC/panic-safety as an explicit fast-follow) for the same reason the naming recommendation favors the smaller path — the acceptance goal is explicitly "a live call happens," not "the full #32 robustness envelope is production-ready." The full #32/#473 design remains the target end-state either way; this is a sequencing decision, not an architecture change.
 - Both recommendations keep every already-validated decision from #32/#473 intact — nothing here reopens or contradicts them.
 
 ## Risks
+
 - **UDP reachability across real home NAT/routers is genuinely unverified.** #32's "blind relay, no STUN/TURN" design works for LAN and works for server-reachable-clients (server has a public/known address), but each CLIENT sitting behind home NAT must be able to send an outbound UDP packet to the server (always possible) and receive the server's forwarded UDP packets back (relies on the router's NAT mapping created by the client's own outbound packet staying open — standard UDP hole-punching-free "server has public IP" topology, which should work for a straightforward client→server model, but has not been validated against real consumer routers/CGNAT). This is the single highest-uncertainty item for the actual 2-device acceptance test and cannot be resolved by code review alone — it needs an early real-network smoke test, ideally before investing in the full jitter-buffer/GC layer.
 - **The silence-packet bootstrapping step is load-bearing, not cosmetic.** Confirmed via `voice_router.rs`'s test `get_forward_targets_skips_none_addr_target`: a peer that has sent zero UDP packets is invisible to the forward set even if it's a full channel participant. Any pipeline-wiring implementation that delays sending until "real mic audio is ready" (rather than sending an immediate silence/announce packet on join, per #32) will silently fail to receive audio from the other peer.
 - **`signaling/handler.rs` dead code is a latent trap.** It defines a plausible-looking but wrong `ServerMessage` enum; anyone extending message dispatch without re-reading #32's explicit warning could wire the wrong enum and silently no-op.
@@ -95,4 +102,5 @@ Note: the target architecture itself is **not open** — design #32 (validated, 
 - **Review-budget guard**: the full pipeline wiring (5 stub files + command + state + connection-loop + UI + naming function) will very likely exceed the 400-line PR budget in one slice regardless of which architecture-sequencing approach is chosen; `sdd-tasks` should plan chained/stacked PR slices, not a single PR.
 
 ## Ready for Proposal
+
 Yes. The architecture to build against is already validated (#32/#473); the only genuinely open design decision (channel-name resolution) has a clear low-effort recommended approach with an explicit deferred alternative; server-side readiness is re-confirmed with no blocking gaps for the stated goal. `sdd-propose` should scope the change as: (1) UUID-v5 name resolution (pure function + `join_voice_channel` wiring), (2) thinnest-working-slice pipeline (capture/playback/udp_client/mixer/session per #32/#473, jitter-buffer/GC/PLC as an explicit fast-follow), (3) UI trigger wiring, (4) an early real-network two-device smoke test as a named validation gate given the NAT-reachability risk above — likely as 2-3 chained PR slices given the 400-line guard.

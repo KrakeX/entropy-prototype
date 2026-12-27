@@ -6,14 +6,14 @@ Test runner: `cargo test -p entropy-client <filter>` (or add `--manifest-path sr
 
 ## Review Workload Forecast
 
-| Field | Value |
-|-------|-------|
-| Estimated changed lines | ~1100–1480 total across 4 slices (S1 ~350–450, S2 ~280–380, S3 ~220–300, S4 ~250–350) |
-| 400-line budget risk | High — proposal itself states the 400-line budget will be exceeded in one PR |
-| Chained PRs recommended | Yes |
-| Suggested split | PR 1 (S1) → PR 2 (S2) → PR 3 (S3) → PR 4 (S4), gates G1/G2 as checkpoints, not PRs |
-| Delivery strategy | ask-on-risk (default) |
-| Chain strategy | feature-branch-chain (user decision 2026-09-15) — PR 1 targets a tracker branch; PR 2-4 each target the immediately previous PR's branch; only the tracker merges to main |
+| Field                   | Value                                                                                                                                                                     |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Estimated changed lines | ~1100–1480 total across 4 slices (S1 ~350–450, S2 ~280–380, S3 ~220–300, S4 ~250–350)                                                                                     |
+| 400-line budget risk    | High — proposal itself states the 400-line budget will be exceeded in one PR                                                                                              |
+| Chained PRs recommended | Yes                                                                                                                                                                       |
+| Suggested split         | PR 1 (S1) → PR 2 (S2) → PR 3 (S3) → PR 4 (S4), gates G1/G2 as checkpoints, not PRs                                                                                        |
+| Delivery strategy       | ask-on-risk (default)                                                                                                                                                     |
+| Chain strategy          | feature-branch-chain (user decision 2026-09-15) — PR 1 targets a tracker branch; PR 2-4 each target the immediately previous PR's branch; only the tracker merges to main |
 
 Decision needed before apply: No (resolved)
 Chained PRs recommended: Yes
@@ -22,14 +22,14 @@ Chain strategy: feature-branch-chain
 
 ### Suggested Work Units
 
-| Unit | Goal | Likely PR | Focused test command | Runtime harness | Rollback boundary |
-|------|------|-----------|----------------------|------------------|--------------------|
-| 1 | S1 transport + session shell + UserId persistence fix | PR 1 | `cargo test -p entropy-client voice::udp_client::` and `voice::session::` and `state::` | N/A — pure Rust unit/integration tests, no audio hardware | Revert `session.rs`, `state.rs` slots, `udp_client.rs`; restore `signaling/handler.rs` |
-| 2 | S2 cpal capture/playback + mixer | PR 2 | `cargo test -p entropy-client voice::mixer::` (pure); capture/playback manual per #32 exception | Manual mic+speaker smoke, one real Linux/macOS/Windows box each (D1/D3 validation) | Revert `capture.rs`/`playback.rs` to `todo!()`; revert `mixer.rs` to `vec![]` |
-| 3 | S3 join path, JoinedChannel dispatch, bootstrap+keepalive | PR 3 | `cargo test -p entropy-client commands::channels::` and `commands::connection::` | Local two-process loopback against a running node (pre-G1 scripted manual) | Revert `channels.rs`/`connection.rs` join wiring; `join_voice_channel` returns `Err("not implemented")` again |
-| 4 | S4 naming.rs + Svelte join-by-name UI | PR 4 | `cargo test -p entropy-client voice::naming::` ; Svelte component tests for `VoiceChannel.svelte` | N/A for naming (pure fn); manual click-through for UI trigger | Revert `naming.rs`; revert Svelte files to mock-only rendering |
-| G1 | Manual gate: two devices, two homes, literal UUID | after PR 1–3 | N/A | **Manual — two physical devices, two separate home NATs, non-localhost.** Not automatable, not skippable, not faked as passing | N/A — verification checkpoint, no code to roll back |
-| G2 | Manual gate: same call, typed channel name | after PR 4 | N/A | **Manual — same two-home setup, join by name through the UI.** Not automatable | N/A — verification checkpoint |
+| Unit | Goal                                                      | Likely PR    | Focused test command                                                                              | Runtime harness                                                                                                                | Rollback boundary                                                                                             |
+| ---- | --------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| 1    | S1 transport + session shell + UserId persistence fix     | PR 1         | `cargo test -p entropy-client voice::udp_client::` and `voice::session::` and `state::`           | N/A — pure Rust unit/integration tests, no audio hardware                                                                      | Revert `session.rs`, `state.rs` slots, `udp_client.rs`; restore `signaling/handler.rs`                        |
+| 2    | S2 cpal capture/playback + mixer                          | PR 2         | `cargo test -p entropy-client voice::mixer::` (pure); capture/playback manual per #32 exception   | Manual mic+speaker smoke, one real Linux/macOS/Windows box each (D1/D3 validation)                                             | Revert `capture.rs`/`playback.rs` to `todo!()`; revert `mixer.rs` to `vec![]`                                 |
+| 3    | S3 join path, JoinedChannel dispatch, bootstrap+keepalive | PR 3         | `cargo test -p entropy-client commands::channels::` and `commands::connection::`                  | Local two-process loopback against a running node (pre-G1 scripted manual)                                                     | Revert `channels.rs`/`connection.rs` join wiring; `join_voice_channel` returns `Err("not implemented")` again |
+| 4    | S4 naming.rs + Svelte join-by-name UI                     | PR 4         | `cargo test -p entropy-client voice::naming::` ; Svelte component tests for `VoiceChannel.svelte` | N/A for naming (pure fn); manual click-through for UI trigger                                                                  | Revert `naming.rs`; revert Svelte files to mock-only rendering                                                |
+| G1   | Manual gate: two devices, two homes, literal UUID         | after PR 1–3 | N/A                                                                                               | **Manual — two physical devices, two separate home NATs, non-localhost.** Not automatable, not skippable, not faked as passing | N/A — verification checkpoint, no code to roll back                                                           |
+| G2   | Manual gate: same call, typed channel name                | after PR 4   | N/A                                                                                               | **Manual — same two-home setup, join by name through the UI.** Not automatable                                                 | N/A — verification checkpoint                                                                                 |
 
 ## Phase 1: S1 — Transport + Session Shell
 

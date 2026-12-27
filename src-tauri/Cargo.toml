@@ -25,8 +25,8 @@ tokio = { version = "1", features = ["full"] }
 quinn = { version = "0.11", features = ["rustls"] }
 rustls = { version = "0.23", features = ["ring"] }
 cpal = "0.15"
-ringbuf = "0.4"  # wait-free SPSC sample ring, no waker (design.md D2). Named fallback: rtrb = "0.3".
-opus-rs = "=0.1.33"  # pure-Rust Opus; crates.io name is `opus-rs`, Rust path is `opus_rs` (see docs.rs)
+ringbuf = "0.4" # wait-free SPSC sample ring, no waker (design.md D2). Named fallback: rtrb = "0.3".
+opus-rs = "=0.1.33" # pure-Rust Opus; crates.io name is `opus-rs`, Rust path is `opus_rs` (see docs.rs)
 ed25519-dalek = "2"
 rand = "0.8"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }

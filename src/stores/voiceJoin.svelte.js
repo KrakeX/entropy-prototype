@@ -1,4 +1,4 @@
-import { invoke, isTauri } from '../utils/tauri.js';
+import { invoke, isTauri } from "../utils/tauri.js";
 
 /**
  * Estado del intento de unión a un canal de voz por nombre (design.md D8,
@@ -8,7 +8,7 @@ import { invoke, isTauri } from '../utils/tauri.js';
  * dispara el comando de Tauri y refleja su resultado.
  */
 export const voiceJoin = $state({
-  status: 'idle', // 'idle' | 'joining' | 'joined' | 'error'
+  status: "idle", // 'idle' | 'joining' | 'joined' | 'error'
   channelName: null,
   channelInfo: null,
   error: null,
@@ -24,24 +24,24 @@ let unlistenJoined = null;
  * @param {string} name
  */
 export async function joinVoiceChannelByName(name) {
-  voiceJoin.status = 'joining';
+  voiceJoin.status = "joining";
   voiceJoin.channelName = name;
   voiceJoin.error = null;
 
   try {
-    const info = await invoke('join_voice_channel', { channelId: name }, null);
+    const info = await invoke("join_voice_channel", { channelId: name }, null);
     if (info === null) {
       // Fuera de Tauri (navegador/mock, ver utils/tauri.js#isTauri) — no
       // hay comando real que invocar; se mantiene idle en lugar de
       // simular un join que nunca ocurrió.
-      voiceJoin.status = 'idle';
+      voiceJoin.status = "idle";
       return;
     }
     voiceJoin.channelInfo = info;
-    voiceJoin.status = 'joined';
+    voiceJoin.status = "joined";
   } catch (err) {
-    voiceJoin.status = 'error';
-    voiceJoin.error = typeof err === 'string' ? err : String(err?.message ?? err);
+    voiceJoin.status = "error";
+    voiceJoin.error = typeof err === "string" ? err : String(err?.message ?? err);
   }
 }
 
@@ -53,9 +53,9 @@ export async function joinVoiceChannelByName(name) {
  */
 export async function listenForVoiceJoinedEvent() {
   if (!isTauri() || unlistenJoined) return;
-  const { listen } = await import('@tauri-apps/api/event');
-  unlistenJoined = await listen('voice://joined', (event) => {
+  const { listen } = await import("@tauri-apps/api/event");
+  unlistenJoined = await listen("voice://joined", (event) => {
     voiceJoin.channelInfo = event.payload;
-    voiceJoin.status = 'joined';
+    voiceJoin.status = "joined";
   });
 }

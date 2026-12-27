@@ -2,29 +2,30 @@
 name: sdd/voice-pipeline-wiring/design
 project: entropy-desktop-app
 ---
+
 # Design: Voice Pipeline Wiring — First Live Two-Device Call
 
 Implements `sdd/voice-pipeline-wiring/proposal` on `exploration.md` + `research.md`. Builds **inside** the validated architecture of #32 (`sdd/voice-mvp-client/design`) and #473 (`sdd/client-codec-packaging/design`) — those are binding, not reopened. This design decides only what they left open plus the sequencing the proposal scoped (S1–S4).
 
 ## Evidence corrections to the research envelope (verified on disk, 2026-09-15)
 
-| Research claim | Verified reality | Source |
-|---|---|---|
-| C1 "cpal 0.18.2 pinned" | **cpal is `0.15` in `Cargo.toml`, resolved `0.15.3` in `Cargo.lock`.** Nothing in this change bumps it. | `src-tauri/Cargo.toml:27`, `Cargo.lock:567` |
-| C5 "`Stream: Send + Sync` since 0.17" | **Does not apply at 0.15.3.** The only `unsafe impl` is `Sync for StreamInner` in the ALSA host; no `impl Send for Stream` anywhere. #32's "own streams on dedicated threads, keep only `Send` handles in `VoiceSession`" is therefore *load-bearing*, not belt-and-braces. | `cpal-0.15.3/src/host/alsa/mod.rs:536` |
-| C9 "PulseAudio/PipeWire need a cargo feature" | **Half wrong: no PulseAudio or PipeWire backend exists in cpal 0.15.3 at all.** Unix deps are `alsa` (non-optional, always compiled) and `jack` (optional). `[features]` contains only `asio` and `oboe-shared-stdcxx`. | `cpal-0.15.3/Cargo.toml:63-95` |
+| Research claim                                | Verified reality                                                                                                                                                                                                                                                                                                     | Source                                                                    |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| C1 "cpal 0.18.2 pinned"                       | **cpal is `0.15` in `Cargo.toml`, resolved `0.15.3` in `Cargo.lock`.** Nothing in this change bumps it.                                                                                                                                                                                                              | `src-tauri/Cargo.toml:27`, `Cargo.lock:567`                               |
+| C5 "`Stream: Send + Sync` since 0.17"         | **Does not apply at 0.15.3.** The only `unsafe impl` is `Sync for StreamInner` in the ALSA host; no `impl Send for Stream` anywhere. #32's "own streams on dedicated threads, keep only `Send` handles in `VoiceSession`" is therefore _load-bearing_, not belt-and-braces.                                          | `cpal-0.15.3/src/host/alsa/mod.rs:536`                                    |
+| C9 "PulseAudio/PipeWire need a cargo feature" | **Half wrong: no PulseAudio or PipeWire backend exists in cpal 0.15.3 at all.** Unix deps are `alsa` (non-optional, always compiled) and `jack` (optional). `[features]` contains only `asio` and `oboe-shared-stdcxx`.                                                                                              | `cpal-0.15.3/Cargo.toml:63-95`                                            |
 | "silence packet payload requirements unknown" | **SFU never reads the payload.** `handle_packet` parses only `header.channel_id`/`header.sender_id`, calls `update_participant_addr`, then relays the original bytes. `VoicePacket::from_bytes` accepts a zero-length payload (`data[4+header_len..]`). The protocol already has `VoiceFlags::is_silence()` (bit 0). | `voice_router.rs:86-150`, `entropy-protocol/src/voice.rs:129-148,196-215` |
 
 ## Architecture Decisions
 
 ### D1 — Linux audio backend: ALSA-only, routed through the ALSA `default` PCM. Do **not** add the `jack` feature.
 
-| Option | Tradeoff | Decision |
-|---|---|---|
-| cpal default (ALSA compiled in, open `default_input_device()`) | On Linux, cpal's `default_*_device()` returns the PCM literally named `"default"`. PulseAudio and PipeWire each install an ALSA client plugin that *owns* `default`, so an ALSA-native client transparently routes through the running sound server — including PipeWire-default distros. No feature, no code branch. | **Chosen** |
-| Add `cpal/jack` | JACK is not the desktop default anywhere in the target audience; the feature pulls `jack 0.11` + a libjack link-time dependency that breaks builds on machines with no JACK installed. Solves nothing PipeWire does not already solve. | Rejected |
-| "Enable the pulseaudio/pipewire feature" (research C9's implied action) | **Not actionable — that feature does not exist in cpal 0.15.3.** Recording this explicitly so nobody re-opens it as an unfinished task. | Rejected (non-existent) |
-| Bump cpal to get a native backend | Out of scope; would invalidate #32's `!Send` stream analysis and the pinned lockfile. | Deferred |
+| Option                                                                  | Tradeoff                                                                                                                                                                                                                                                                                                              | Decision                |
+| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| cpal default (ALSA compiled in, open `default_input_device()`)          | On Linux, cpal's `default_*_device()` returns the PCM literally named `"default"`. PulseAudio and PipeWire each install an ALSA client plugin that _owns_ `default`, so an ALSA-native client transparently routes through the running sound server — including PipeWire-default distros. No feature, no code branch. | **Chosen**              |
+| Add `cpal/jack`                                                         | JACK is not the desktop default anywhere in the target audience; the feature pulls `jack 0.11` + a libjack link-time dependency that breaks builds on machines with no JACK installed. Solves nothing PipeWire does not already solve.                                                                                | Rejected                |
+| "Enable the pulseaudio/pipewire feature" (research C9's implied action) | **Not actionable — that feature does not exist in cpal 0.15.3.** Recording this explicitly so nobody re-opens it as an unfinished task.                                                                                                                                                                               | Rejected (non-existent) |
+| Bump cpal to get a native backend                                       | Out of scope; would invalidate #32's `!Send` stream analysis and the pinned lockfile.                                                                                                                                                                                                                                 | Deferred                |
 
 **Hard implementation consequence:** capture/playback MUST use `Host::default_input_device()` / `default_output_device()`, and MUST NOT pick a device by iterating `devices()` and matching an `hw:` name. Opening `hw:X,Y` directly takes exclusive control of the card and will fail or steal audio on a PipeWire/Pulse desktop. This is the whole of the Linux backend strategy.
 
@@ -32,14 +33,15 @@ Implements `sdd/voice-pipeline-wiring/proposal` on `exploration.md` + `research.
 
 The real problem is not "which queue" — it is that every wakeup primitive available to an async consumer (`tokio::sync::mpsc::try_send`, `Notify`, `crossbeam-channel::try_send`) performs a waker call from inside the RT callback, which can allocate, take a `Mutex`, or issue an `eventfd` write syscall to unpark a Tokio worker. Since voice is isochronous at exactly 50 Hz, the consumer does not need to be told anything.
 
-| Option | Tradeoff | Decision |
-|---|---|---|
-| `ringbuf` heap SPSC, `f32` samples, allocated once at `start()`, `push_slice`/`pop_slice`; **no waker**; async side drains on `tokio::time::interval(5 ms)` | Callback does only relaxed/acquire-release atomic index updates on a preallocated buffer: no lock, no allocation, no syscall, no waker — the strongest possible reading of the proposal's "nothing blocks, locks, or allocates inside the cpal callback". Cost: ≤5 ms added latency, negligible against a 20 ms frame and internet RTT. Drift between the device clock and the Tokio timer self-corrects because each tick drains *all* whole frames available, not exactly one. | **Chosen** (`ringbuf = "0.4"`) |
-| `tokio::sync::mpsc` bounded + `try_send` from the callback | Simplest to write, and it is what most Tauri+cpal code does. Rejected: `try_send` wakes the receiver from the RT thread (potential unpark syscall), and Tokio's mpsc block list is not allocation-free by construction. | Rejected |
-| `crossbeam-channel` bounded + `try_send` (already transitively in `Cargo.lock` 0.5.15) | Free build-wise, but `SyncWaker::notify()` takes a `Mutex` whenever a receiver is parked, and the consumer's `recv()` is blocking, so it needs `spawn_blocking` to live next to Tokio. Rejected on both counts. | Rejected |
-| `rtrb = "0.3"` | Same wait-free SPSC guarantee, smaller API surface. | **Named fallback** if `ringbuf` 0.4's `Split`/`Producer`/`Consumer` trait-import churn proves painful. |
+| Option                                                                                                                                                      | Tradeoff                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Decision                                                                                               |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `ringbuf` heap SPSC, `f32` samples, allocated once at `start()`, `push_slice`/`pop_slice`; **no waker**; async side drains on `tokio::time::interval(5 ms)` | Callback does only relaxed/acquire-release atomic index updates on a preallocated buffer: no lock, no allocation, no syscall, no waker — the strongest possible reading of the proposal's "nothing blocks, locks, or allocates inside the cpal callback". Cost: ≤5 ms added latency, negligible against a 20 ms frame and internet RTT. Drift between the device clock and the Tokio timer self-corrects because each tick drains _all_ whole frames available, not exactly one. | **Chosen** (`ringbuf = "0.4"`)                                                                         |
+| `tokio::sync::mpsc` bounded + `try_send` from the callback                                                                                                  | Simplest to write, and it is what most Tauri+cpal code does. Rejected: `try_send` wakes the receiver from the RT thread (potential unpark syscall), and Tokio's mpsc block list is not allocation-free by construction.                                                                                                                                                                                                                                                          | Rejected                                                                                               |
+| `crossbeam-channel` bounded + `try_send` (already transitively in `Cargo.lock` 0.5.15)                                                                      | Free build-wise, but `SyncWaker::notify()` takes a `Mutex` whenever a receiver is parked, and the consumer's `recv()` is blocking, so it needs `spawn_blocking` to live next to Tokio. Rejected on both counts.                                                                                                                                                                                                                                                                  | Rejected                                                                                               |
+| `rtrb = "0.3"`                                                                                                                                              | Same wait-free SPSC guarantee, smaller API surface.                                                                                                                                                                                                                                                                                                                                                                                                                              | **Named fallback** if `ringbuf` 0.4's `Split`/`Producer`/`Consumer` trait-import churn proves painful. |
 
 **Sample granularity, not frame granularity.** cpal delivers arbitrary buffer lengths; a frame-shaped queue would need reframing inside the callback. Rings carry raw mono `f32`:
+
 - **Capture**: callback downmixes to mono by **averaging across channels** (not "take channel 0" — several USB headsets put the mic on channel 1) and `push_slice`es. On a full ring it drops the excess and bumps an `AtomicU64` counter. Capacity = 10 frames = 9600 samples.
 - **Playback**: callback `pop_slice`es and **fills any shortfall with `0.0`** (underrun ⇒ silence, never a stale repeat), duplicating each mono sample across the output channel count. Capacity = 10 frames.
 
@@ -58,19 +60,20 @@ let cfg = device.supported_input_configs()?                    // cpal 0.15.3 De
     .min_by_key(|c| c.channels())                              // prefer mono/fewest channels
     .ok_or_else(|| anyhow!("device has no f32 config supporting 48 kHz"))?;
 ```
-`try_with_sample_rate` (non-panicking; `with_sample_rate` panics) returns `None` rather than relying on the backend to reject a bad rate, so we never *construct* a mismatched config. Failure is an explicit, user-visible `anyhow` error at join time — never a silently resampled or silently wrong-pitch stream. Resampling (`rubato`/`fixed-resample`) is the **named exit** if a target device turns out to have no 48 kHz f32 config; it is not built now.
+
+`try_with_sample_rate` (non-panicking; `with_sample_rate` panics) returns `None` rather than relying on the backend to reject a bad rate, so we never _construct_ a mismatched config. Failure is an explicit, user-visible `anyhow` error at join time — never a silently resampled or silently wrong-pitch stream. Resampling (`rubato`/`fixed-resample`) is the **named exit** if a target device turns out to have no 48 kHz f32 config; it is not built now.
 
 ### D4 — Bootstrap and keepalive packets: header-only, `is_silence` set, **empty payload**.
 
 `voice_router.rs` proves the SFU needs only a parseable header from that sender's socket to learn its address. But it relays bytes verbatim, so the packet also lands on every peer's decoder — which is why the payload must not be Opus-shaped garbage and must not be a real encoded silent frame either (that would cost an encoder call and add a decodable frame to the peer's playout for no benefit).
 
-| Property | Value |
-|---|---|
-| Payload | `Vec::new()` — zero bytes. Accepted by `VoicePacket::from_bytes` (payload slice may be empty) and by the SFU. |
-| Flags | `VoiceFlags::empty().with_silence()` — the protocol's own bit 0, already used this way in the SFU's own test. |
-| Sequence | Consumes the session's normal monotonic counter, so a receiver's `delta` arithmetic stays consistent. |
-| Receiver rule | **Check `header.flags.is_silence()` before anything else and `continue`.** Never hand an empty payload to `VoiceDecoder::decode` — `opus_rs::decode` takes a required `&[u8]`, and an empty slice is exactly #473's D0 concealment probe, not an audio frame. |
-| Join trigger | Sent **once, immediately** after `JoinedChannel` is received and `VoiceSession::start()` returns — before the capture stream has produced a single frame. This is the load-bearing step from the proposal. |
+| Property          | Value                                                                                                                                                                                                                                                                                                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Payload           | `Vec::new()` — zero bytes. Accepted by `VoicePacket::from_bytes` (payload slice may be empty) and by the SFU.                                                                                                                                                                                                                                                                      |
+| Flags             | `VoiceFlags::empty().with_silence()` — the protocol's own bit 0, already used this way in the SFU's own test.                                                                                                                                                                                                                                                                      |
+| Sequence          | Consumes the session's normal monotonic counter, so a receiver's `delta` arithmetic stays consistent.                                                                                                                                                                                                                                                                              |
+| Receiver rule     | **Check `header.flags.is_silence()` before anything else and `continue`.** Never hand an empty payload to `VoiceDecoder::decode` — `opus_rs::decode` takes a required `&[u8]`, and an empty slice is exactly #473's D0 concealment probe, not an audio frame.                                                                                                                      |
+| Join trigger      | Sent **once, immediately** after `JoinedChannel` is received and `VoiceSession::start()` returns — before the capture stream has produced a single frame. This is the load-bearing step from the proposal.                                                                                                                                                                         |
 | Keepalive trigger | A `tokio::time::interval(18 s)` branch in the send task's `select!`. It fires **only if no voice packet has been sent since the previous tick** (tracked by a `last_sent_at: Instant` the send path updates), so a talking user never emits redundant keepalives. 18 s sits inside the proposal's 15–25 s window and well under RFC 4787's 2-minute MUST floor (research C11/C12). |
 
 ### D5 — `VoiceSession` shape and lifecycle
@@ -94,6 +97,7 @@ impl VoiceSession {
     pub async fn stop(self) -> anyhow::Result<()>;      // by value: handles cannot be reused
 }
 ```
+
 Every field is `Send`. The two `cpal::Stream`s are constructed, held, and dropped **entirely on their own `std::thread`**, which is what makes this compile at cpal 0.15.3 where `Stream` is not `Send` (see Evidence table).
 
 **Storage**: `AppState` gains `pub voice_session: Arc<tokio::sync::Mutex<Option<VoiceSession>>>` (proposal-specified; `tokio::sync::Mutex` to match the file's existing import, not `std::sync::Mutex`).
@@ -108,6 +112,7 @@ Delete the stale `[4B peer_id][4B seq][encrypted opus]` doc comment (it is activ
 pub fn pack(header: &VoiceHeader, payload: &[u8]) -> Vec<u8>;              // VoicePacket::to_bytes
 pub fn unpack(buf: &[u8]) -> Result<(VoiceHeader, Vec<u8>), VoicePacketError>; // VoicePacket::from_bytes
 ```
+
 Never hand-parse header fields; never hardcode 62 or 1338 — derive from `VoiceHeader::encoded_len()` (#32 clause b/c/d).
 
 **Send task** — `select!` over: (1) `drain_interval.tick()` → pop whole 960-sample frames from the capture ring, `VoiceEncoder::encode`, `pack`, `socket.send`; (2) `keepalive.tick()` → conditional D4 packet; (3) `shutdown_rx`. Send errors are `warn`-logged and the frame dropped — never fatal (#32's UDP policy). A release-mode size check drops any frame exceeding `MAX_VOICE_PACKET_SIZE` before the syscall.
@@ -145,15 +150,18 @@ pub fn channel_id_from_name(name: &str) -> entropy_protocol::types::ChannelId {
     )
 }
 ```
-**Why a derivation and not a hardcoded namespace literal**: UUID v5 requires *a* fixed namespace, and a random pasted literal is unauditable and un-reproducible by a second implementation. `NAMESPACE_DNS` over the DNS-shaped label `voice.entropy.chat` is the RFC 4122 §4.3 intended use, is reproducible by anyone with a UUID library, and collides with nothing else. `new_v5` is one SHA-1 over ~34 bytes and runs once per join — the cost of not freezing a literal is nil. A golden unit test pins the derived value so a future edit to the label is a visible test failure, not a silent split-brain where old and new clients derive different channels for the same name.
+
+**Why a derivation and not a hardcoded namespace literal**: UUID v5 requires _a_ fixed namespace, and a random pasted literal is unauditable and un-reproducible by a second implementation. `NAMESPACE_DNS` over the DNS-shaped label `voice.entropy.chat` is the RFC 4122 §4.3 intended use, is reproducible by anyone with a UUID library, and collides with nothing else. `new_v5` is one SHA-1 over ~34 bytes and runs once per join — the cost of not freezing a literal is nil. A golden unit test pins the derived value so a future edit to the label is a visible test failure, not a silent split-brain where old and new clients derive different channels for the same name.
 
 `join_voice_channel(channel_id: String)` keeps its signature (already registered in `generate_handler!`) and disambiguates its input:
+
 ```rust
 let cid: entropy_protocol::types::ChannelId = match channel_id.parse() {   // FromStr = UUID parse
     Ok(id) => id,                                     // literal-UUID path → G1
     Err(_)  => voice::naming::channel_id_from_name(&channel_id),  // typed-name path → G2
 };
 ```
+
 One entry point serves both gates; G1 needs no throwaway command. A typo derives a different, empty channel with no error — the accepted MVP failure mode the exploration already named.
 
 ### D9 — `JoinedChannel` correlation without a second QUIC reader
@@ -185,45 +193,45 @@ QUIC: connect_to_node's EXISTING loop ─→ JoinedChannel ─→ oneshot ─→
 
 ## File Changes
 
-| File | Action | Slice | Description |
-|---|---|---|---|
-| `src-tauri/Cargo.toml` | Modify | S1/S2 | `ringbuf = "0.4"`; `uuid` features `+= ["v5"]`. cpal stays `0.15`. |
-| `src-tauri/src/voice/udp_client.rs` | Modify | S1 | `pack`/`unpack`; send + recv `select!` tasks; delete the stale wire-format doc comment |
-| `src-tauri/src/voice/session.rs` | Create | S1 | `VoiceSession` (D5): socket, ring splits, thread/task handles, `start`/`stop` |
-| `src-tauri/src/state.rs` | Modify | S1 | `voice_session` slot, `pending_join` slot, `ChannelId` → `ChannelIdStr` rename |
-| `src-tauri/src/signaling/handler.rs` | Delete | S1 | Dead divergent enum; drop `pub mod handler;` from `signaling/mod.rs` |
-| `src-tauri/src/voice/capture.rs` | Modify | S2 | cpal input stream on its own thread, D3 negotiation, mono-average downmix, ring producer |
-| `src-tauri/src/voice/playback.rs` | Modify | S2 | cpal output stream on its own thread, D3 negotiation, ring consumer, `0.0` underrun fill, channel duplication |
-| `src-tauri/src/voice/mixer.rs` | Modify | S2 | Real `mix_frames` sum + clamp (D7) |
-| `src-tauri/src/commands/connection.rs` | Modify | S3 | `AppHandle` param; extend the existing loop in place to dispatch `JoinedChannel` (D9) |
-| `src-tauri/src/commands/channels.rs` | Modify | S3 | Real `join_voice_channel`/`leave_voice_channel`; D8 boundary; D4 join packet |
-| `src-tauri/src/voice/naming.rs` | Create | S4 | Pure `channel_id_from_name` / `normalize_channel_name` (D8) |
-| `src-tauri/src/voice/mod.rs` | Modify | S1/S4 | Declare `session`, `naming` |
-| `src/features/channels/VoiceChannel.svelte`, `ChannelSidebar.svelte`, `src/data/mock.js` | Modify | S4 | Join-by-typed-name input + `invoke('join_voice_channel', ...)`; listen for `voice://joined` |
-| `src-tauri/src/voice/codec.rs` | Untouched | — | Given dependency (#473/#477), 15/15 green |
+| File                                                                                     | Action    | Slice | Description                                                                                                   |
+| ---------------------------------------------------------------------------------------- | --------- | ----- | ------------------------------------------------------------------------------------------------------------- |
+| `src-tauri/Cargo.toml`                                                                   | Modify    | S1/S2 | `ringbuf = "0.4"`; `uuid` features `+= ["v5"]`. cpal stays `0.15`.                                            |
+| `src-tauri/src/voice/udp_client.rs`                                                      | Modify    | S1    | `pack`/`unpack`; send + recv `select!` tasks; delete the stale wire-format doc comment                        |
+| `src-tauri/src/voice/session.rs`                                                         | Create    | S1    | `VoiceSession` (D5): socket, ring splits, thread/task handles, `start`/`stop`                                 |
+| `src-tauri/src/state.rs`                                                                 | Modify    | S1    | `voice_session` slot, `pending_join` slot, `ChannelId` → `ChannelIdStr` rename                                |
+| `src-tauri/src/signaling/handler.rs`                                                     | Delete    | S1    | Dead divergent enum; drop `pub mod handler;` from `signaling/mod.rs`                                          |
+| `src-tauri/src/voice/capture.rs`                                                         | Modify    | S2    | cpal input stream on its own thread, D3 negotiation, mono-average downmix, ring producer                      |
+| `src-tauri/src/voice/playback.rs`                                                        | Modify    | S2    | cpal output stream on its own thread, D3 negotiation, ring consumer, `0.0` underrun fill, channel duplication |
+| `src-tauri/src/voice/mixer.rs`                                                           | Modify    | S2    | Real `mix_frames` sum + clamp (D7)                                                                            |
+| `src-tauri/src/commands/connection.rs`                                                   | Modify    | S3    | `AppHandle` param; extend the existing loop in place to dispatch `JoinedChannel` (D9)                         |
+| `src-tauri/src/commands/channels.rs`                                                     | Modify    | S3    | Real `join_voice_channel`/`leave_voice_channel`; D8 boundary; D4 join packet                                  |
+| `src-tauri/src/voice/naming.rs`                                                          | Create    | S4    | Pure `channel_id_from_name` / `normalize_channel_name` (D8)                                                   |
+| `src-tauri/src/voice/mod.rs`                                                             | Modify    | S1/S4 | Declare `session`, `naming`                                                                                   |
+| `src/features/channels/VoiceChannel.svelte`, `ChannelSidebar.svelte`, `src/data/mock.js` | Modify    | S4    | Join-by-typed-name input + `invoke('join_voice_channel', ...)`; listen for `voice://joined`                   |
+| `src-tauri/src/voice/codec.rs`                                                           | Untouched | —     | Given dependency (#473/#477), 15/15 green                                                                     |
 
 ## Testing Strategy
 
 #32's user-approved Strict-TDD exception is inherited unchanged: cpal I/O paths are manual/smoke only; every pure function is automated.
 
-| Layer | What | Approach |
-|---|---|---|
-| Unit | `pack`/`unpack` round-trip; framing overhead equals `VoiceHeader::encoded_len()`, never a literal | `cargo test` against `entropy_protocol` |
-| Unit | `unpack` rejects truncated/malformed buffers without panicking | table test |
-| Unit | `mix_frames`: sum, positive clip, negative clip, empty input, single-frame identity | pure table test |
-| Unit | `channel_id_from_name` determinism; `"  Competitivo "` == `"competitivo"`; distinct names ⇒ distinct ids; **golden literal pinning the derived namespace** | pure test |
-| Unit | A silence packet round-trips with an empty payload and `flags.is_silence() == true` | pure test |
-| Unit | Keepalive predicate: fires only when `last_sent_at` precedes the tick | pure fn on injected `Instant` |
-| Integration | Local two-process loopback against a running node: both peers hear each other | scripted manual, pre-G1 |
-| Manual/G1 | Two devices, two homes, literal UUID, audible both ways; **assert the join-time silence packet leaves before any mic audio** (tcpdump/`trace!`) | acceptance gate |
-| Manual/G2 | Same, joining by typed name | acceptance gate |
-| Manual | PipeWire-default Linux desktop enumerates and opens `default` correctly (validates D1) | one real machine, before lock-in |
+| Layer       | What                                                                                                                                                       | Approach                                |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| Unit        | `pack`/`unpack` round-trip; framing overhead equals `VoiceHeader::encoded_len()`, never a literal                                                          | `cargo test` against `entropy_protocol` |
+| Unit        | `unpack` rejects truncated/malformed buffers without panicking                                                                                             | table test                              |
+| Unit        | `mix_frames`: sum, positive clip, negative clip, empty input, single-frame identity                                                                        | pure table test                         |
+| Unit        | `channel_id_from_name` determinism; `"  Competitivo "` == `"competitivo"`; distinct names ⇒ distinct ids; **golden literal pinning the derived namespace** | pure test                               |
+| Unit        | A silence packet round-trips with an empty payload and `flags.is_silence() == true`                                                                        | pure test                               |
+| Unit        | Keepalive predicate: fires only when `last_sent_at` precedes the tick                                                                                      | pure fn on injected `Instant`           |
+| Integration | Local two-process loopback against a running node: both peers hear each other                                                                              | scripted manual, pre-G1                 |
+| Manual/G1   | Two devices, two homes, literal UUID, audible both ways; **assert the join-time silence packet leaves before any mic audio** (tcpdump/`trace!`)            | acceptance gate                         |
+| Manual/G2   | Same, joining by typed name                                                                                                                                | acceptance gate                         |
+| Manual      | PipeWire-default Linux desktop enumerates and opens `default` correctly (validates D1)                                                                     | one real machine, before lock-in        |
 
 ## Threat Matrix
 
 **N/A** — this change introduces no routing, shell command, subprocess, VCS/PR automation, executable-file classification, or process-integration boundary.
 
-Security note (not a matrix row): the recv task parses attacker-influenceable UDP from an unauthenticated `sender_id` (#32/#30's explicitly accepted, #28-deferred risk). This MVP slice deliberately omits `catch_unwind` around decode (#473 D4), so a decoder panic kills the recv task and voice dies silently. That is a *known regression against #473's target state*, scoped to the fast-follow, and it is why the fast-follow is named-not-optional.
+Security note (not a matrix row): the recv task parses attacker-influenceable UDP from an unauthenticated `sender_id` (#32/#30's explicitly accepted, #28-deferred risk). This MVP slice deliberately omits `catch_unwind` around decode (#473 D4), so a decoder panic kills the recv task and voice dies silently. That is a _known regression against #473's target state_, scoped to the fast-follow, and it is why the fast-follow is named-not-optional.
 
 ## Migration / Rollout
 
@@ -231,13 +239,13 @@ No migration, no persisted state, no protocol or server change. Revertible per s
 
 ## Open Questions
 
-- [ ] **`self_id` provenance is unresolved and it is a correctness bug if wrong.** `connect_to_node` generates `let user_id = UserId::new()` at `connection.rs:50` and **drops it** — it is never stored in `AppState`. `VoiceSession.self_id` must be *that exact* `UserId`, because the SFU keys address-learning and sender-exclusion on it. S1 must persist the Hello `user_id` into `AppState`; generating a fresh one at join time would make the SFU refuse to learn our address (`update_participant_addr` is a no-op for a non-participant) and would break self-echo suppression. Flagged as the highest-value thing for `sdd-tasks` to sequence first.
+- [ ] **`self_id` provenance is unresolved and it is a correctness bug if wrong.** `connect_to_node` generates `let user_id = UserId::new()` at `connection.rs:50` and **drops it** — it is never stored in `AppState`. `VoiceSession.self_id` must be _that exact_ `UserId`, because the SFU keys address-learning and sender-exclusion on it. S1 must persist the Hello `user_id` into `AppState`; generating a fresh one at join time would make the SFU refuse to learn our address (`update_participant_addr` is a no-op for a non-participant) and would break self-echo suppression. Flagged as the highest-value thing for `sdd-tasks` to sequence first.
 - [ ] `ringbuf` 0.4's exact `Split`/`Producer`/`Consumer` trait-import surface is not verified here (only `Cargo.lock` was inspected; `ringbuf` is not yet a dependency). If 0.4's API churn is worse than expected, switch to `rtrb = "0.3"` — same wait-free SPSC guarantee, decided in D2, no design change.
 - [ ] Whether the frontend should surface a derived-channel-id preview so a typo is visible before joining. Product decision, not architectural.
 
 ## Carried Risks
 
-- **cpal sample-rate-mismatch behavior on macOS CoreAudio and Linux ALSA is NOT verified and cannot be verified here without running code on those platforms.** Only Windows/WASAPI's `StreamConfigNotSupported` is confirmed (research C8, GitHub cpal#593). CoreAudio is *anecdotally* reported to resample silently, which would be a worse failure than an error because it is inaudible until pitch or timing is wrong. **D3 is written to be correct either way**: `try_with_sample_rate` returns `None` instead of constructing a mismatched config, so we never reach the backend's undefined behavior on any platform. The residual risk is only that a device with no 48 kHz f32 config produces a clean join-time error rather than working — an explicit, visible failure, with resampling as the named exit.
+- **cpal sample-rate-mismatch behavior on macOS CoreAudio and Linux ALSA is NOT verified and cannot be verified here without running code on those platforms.** Only Windows/WASAPI's `StreamConfigNotSupported` is confirmed (research C8, GitHub cpal#593). CoreAudio is _anecdotally_ reported to resample silently, which would be a worse failure than an error because it is inaudible until pitch or timing is wrong. **D3 is written to be correct either way**: `try_with_sample_rate` returns `None` instead of constructing a mismatched config, so we never reach the backend's undefined behavior on any platform. The residual risk is only that a device with no 48 kHz f32 config produces a clean join-time error rather than working — an explicit, visible failure, with resampling as the named exit.
 - **Cross-home-NAT UDP reachability remains empirically unverified** and is not resolvable by design work (research: per-router timeout data does not exist generically). G1 runs early specifically to surface it before the fast-follow investment.
 - **D1 is reasoned from cpal 0.15.3's source plus how PulseAudio/PipeWire ALSA client plugins work — it has not been executed on a PipeWire desktop.** The mechanism (cpal's ALSA host returns the PCM named `"default"`) is verified in source; the plugin interception is standard, well-documented Linux behavior but untested here. The testing table carries a required one-machine validation before lock-in. If it fails, the exit is a device-picker UI, not a cargo feature — no feature exists to enable.
 - **N≥3 audio quality is knowingly poor.** D7's 20 ms accumulator has no reorder or timing tolerance; any sender whose packet misses its tick is dropped for that frame. Accepted MVP-only, superseded by the fast-follow jitter buffer.

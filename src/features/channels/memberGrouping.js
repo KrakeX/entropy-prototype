@@ -12,9 +12,7 @@ export const WINDOW_THRESHOLD = 100;
  * @returns {Array<{id:string,label:string,online:Array,offline:Array}>}
  */
 export function groupMembers(members, roles) {
-  const hoistedRoles = [...roles]
-    .filter((r) => r.hoist)
-    .sort((a, b) => a.position - b.position);
+  const hoistedRoles = [...roles].filter((r) => r.hoist).sort((a, b) => a.position - b.position);
 
   const groups = hoistedRoles.map((role) => ({
     id: role.id,
@@ -23,13 +21,13 @@ export function groupMembers(members, roles) {
     offline: [],
   }));
 
-  const defaultGroup = { id: '__default__', label: 'Sin Rol', online: [], offline: [] };
+  const defaultGroup = { id: "__default__", label: "Sin Rol", online: [], offline: [] };
 
   const roleToGroup = new Map(groups.map((g) => [g.id, g]));
 
   for (const member of members) {
     const targetGroup = (member.roleId && roleToGroup.get(member.roleId)) || defaultGroup;
-    const bucket = member.status === 'online' ? targetGroup.online : targetGroup.offline;
+    const bucket = member.status === "online" ? targetGroup.online : targetGroup.offline;
     bucket.push(member);
   }
 
@@ -57,7 +55,13 @@ export function groupMembers(members, roles) {
  * @param {number} [threshold]
  * @returns {{items: Array, offsetTop: number, totalHeight: number, windowed: boolean}}
  */
-export function windowSlice(items, scrollTop, containerHeight, rowHeight, threshold = WINDOW_THRESHOLD) {
+export function windowSlice(
+  items,
+  scrollTop,
+  containerHeight,
+  rowHeight,
+  threshold = WINDOW_THRESHOLD,
+) {
   const totalHeight = items.length * rowHeight;
 
   if (items.length <= threshold) {

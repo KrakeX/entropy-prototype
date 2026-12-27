@@ -8,14 +8,14 @@ No `udp_client.rs`/`mixer.rs`/`capture.rs` wiring: that pipeline integration is 
 
 ## Review Workload Forecast
 
-| Field | Value |
-|-------|-------|
+| Field                   | Value                                                                                                                                                   |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Estimated changed lines | ~320–420 (`codec.rs` adapter+tests ~250–320; `Entitlements.plist`+`Info.plist` ~35; `Cargo.toml`+`tauri.conf.json` ~6; D0 experiment/regression ~15–25) |
-| 400-line budget risk | Medium (borderline; single `conceal()` implementation confirmed sufficient post-0.5 resolution — no dual real/silence-fallback branch needed) |
-| Chained PRs recommended | Yes |
-| Suggested split | PR 1 (D0 gate) → PR 2 (codec core) → PR 3 (loss/panic), parallel PR 4 (entitlements) |
-| Delivery strategy | ask-on-risk (default; not overridden by orchestrator context) |
-| Chain strategy | pending — user must choose stacked-to-main vs feature-branch-chain |
+| 400-line budget risk    | Medium (borderline; single `conceal()` implementation confirmed sufficient post-0.5 resolution — no dual real/silence-fallback branch needed)           |
+| Chained PRs recommended | Yes                                                                                                                                                     |
+| Suggested split         | PR 1 (D0 gate) → PR 2 (codec core) → PR 3 (loss/panic), parallel PR 4 (entitlements)                                                                    |
+| Delivery strategy       | ask-on-risk (default; not overridden by orchestrator context)                                                                                           |
+| Chain strategy          | pending — user must choose stacked-to-main vs feature-branch-chain                                                                                      |
 
 Decision needed before apply: Yes
 Chained PRs recommended: Yes
@@ -24,12 +24,12 @@ Chain strategy: pending
 
 ### Suggested Work Units
 
-| Unit | Goal | Likely PR | Focused test command | Runtime harness | Rollback boundary |
-|------|------|-----------|----------------------|------------------|--------------------|
-| 1 | D0 gate + `opus-rs` dependency | PR 1 | `cargo test -p entropy-client d0_` | N/A — pure Rust test, no audio hardware | Revert `Cargo.toml` dep line + remove D0 test |
-| 2 | Codec adapter core (round-trip/size/bare-payload/no-recovery-API) | PR 2 | `cargo test -p entropy-client voice::codec::` | N/A — pure unit tests | Revert adapter methods in `codec.rs`; restore `todo!()` stubs |
-| 3 | Loss policy, instrumentation, panic safety | PR 3 | `cargo test -p entropy-client voice::codec::` | Manual mic loopback smoke (#32's approved Strict-TDD exception), or N/A if kept pure-logic-only | Revert added functions/tests in `codec.rs`, independent of Unit 2 |
-| 4 | macOS entitlements + bundle verification | PR 4 (parallel to 1–3) | N/A — static plist/JSON check, no `cargo test` | `tauri build --bundles app --target aarch64-apple-darwin` then `codesign -d --entitlements -` + `plutil -p` | Delete `Entitlements.plist`/`Info.plist`; revert `bundle.macOS` block |
+| Unit | Goal                                                              | Likely PR              | Focused test command                           | Runtime harness                                                                                             | Rollback boundary                                                     |
+| ---- | ----------------------------------------------------------------- | ---------------------- | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| 1    | D0 gate + `opus-rs` dependency                                    | PR 1                   | `cargo test -p entropy-client d0_`             | N/A — pure Rust test, no audio hardware                                                                     | Revert `Cargo.toml` dep line + remove D0 test                         |
+| 2    | Codec adapter core (round-trip/size/bare-payload/no-recovery-API) | PR 2                   | `cargo test -p entropy-client voice::codec::`  | N/A — pure unit tests                                                                                       | Revert adapter methods in `codec.rs`; restore `todo!()` stubs         |
+| 3    | Loss policy, instrumentation, panic safety                        | PR 3                   | `cargo test -p entropy-client voice::codec::`  | Manual mic loopback smoke (#32's approved Strict-TDD exception), or N/A if kept pure-logic-only             | Revert added functions/tests in `codec.rs`, independent of Unit 2     |
+| 4    | macOS entitlements + bundle verification                          | PR 4 (parallel to 1–3) | N/A — static plist/JSON check, no `cargo test` | `tauri build --bundles app --target aarch64-apple-darwin` then `codesign -d --entitlements -` + `plutil -p` | Delete `Entitlements.plist`/`Info.plist`; revert `bundle.macOS` block |
 
 ## Phase 0: D0 Blocking Gate (sequential, must run first)
 
@@ -59,7 +59,7 @@ Phase 1.2–1.4 and Phase 5 (macOS entitlements) are independent of D0 and may r
 ## Phase 2: Codec Adapter Core (TDD)
 
 - [x] 2.1 RED: failing test `encode_decode_round_trip` in `codec.rs` — synthetic 20 ms/48 kHz/mono PCM, RMS-tolerant (not bit-exact). [Req: Round-Trip Correctness — scenario 1]
-  - RED confirmed by compile failure (`E0433: cannot find type VoiceEncoder/VoiceDecoder`) before implementation existed. Final assertion compares RMS *energy* (not sample-aligned error) because Opus's encoder look-ahead/delay shifts the decoded waveform in time within a single cold frame — a sample-by-sample diff is dominated by phase mismatch, not quality loss; energy conservation is delay-independent and still fails on silence/garbage/saturation. Triangulated with a second tone (different frequency/amplitude).
+  - RED confirmed by compile failure (`E0433: cannot find type VoiceEncoder/VoiceDecoder`) before implementation existed. Final assertion compares RMS _energy_ (not sample-aligned error) because Opus's encoder look-ahead/delay shifts the decoded waveform in time within a single cold frame — a sample-by-sample diff is dominated by phase mismatch, not quality loss; energy conservation is delay-independent and still fails on silence/garbage/saturation. Triangulated with a second tone (different frequency/amplitude).
 - [x] 2.2 GREEN: implement `VoiceEncoder::new/encode` and `VoiceDecoder::new/decode` wrapping `OpusEncoder`/`OpusDecoder` (D1), `.map_err(anyhow::Error::msg).context(..)`; replace `todo!()` stubs. [Req: Fixed Encoding Parameters]
   - Implemented both structs; `bitrate_bps = 64_000` set explicitly at construction (not relying on the crate default). `todo!()` stubs (`encode_frame`/`decode_frame`) removed — grepped the whole crate first to confirm no external callers (voice pipeline wiring is #32's job, out of scope here).
 - [x] 2.3 RED→GREEN: test + impl asserting encoded length ≤ `MAX_ENCODED_BYTES` (≤ 1338 payload budget), using a reused `[u8; MAX_ENCODED_BYTES]` scratch buffer (no per-frame alloc). [Req: Round-Trip Correctness — scenario 2]

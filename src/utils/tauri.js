@@ -2,7 +2,7 @@
  * Detecta si la app corre dentro de Tauri (desktop) o en el navegador (web/GitHub Pages).
  * Cuando corre en el navegador, `invoke` no está disponible y debemos usar mock data.
  */
-export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 /**
  * Wrapper seguro sobre invoke que hace fallback al valor por defecto cuando no está en Tauri.
@@ -14,7 +14,7 @@ export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS
  */
 export async function invoke(command, args = {}, fallback = null) {
   if (!isTauri()) return fallback;
-  const { invoke: tauriInvoke } = await import('@tauri-apps/api/core');
+  const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
   return tauriInvoke(command, args);
 }
 
@@ -26,5 +26,5 @@ export async function invoke(command, args = {}, fallback = null) {
  * @returns {Promise<{status: string, source: string}>}
  */
 export async function connectionStatus() {
-  return invoke('connection_status', {}, { status: 'connected', source: 'mock' });
+  return invoke("connection_status", {}, { status: "connected", source: "mock" });
 }

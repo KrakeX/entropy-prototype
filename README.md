@@ -10,6 +10,7 @@ Cliente de escritorio para una plataforma de comunicación en tiempo real para e
 ## Stack
 
 ### Frontend
+
 - **Framework:** Svelte 5
 - **Build tool:** Vite 8
 - **Diseño:** Google Stitch (design system propio)
@@ -17,6 +18,7 @@ Cliente de escritorio para una plataforma de comunicación en tiempo real para e
 - **Iconos:** Material Symbols
 
 ### Desktop (Tauri v2)
+
 - **Runtime:** Tauri 2 — envuelve el frontend Svelte en una ventana nativa
 - **Backend:** Rust (tokio, async)
 - **Audio:** cpal (captura/playback cross-platform) + Opus (codec)
@@ -54,6 +56,7 @@ src-tauri/                    # Backend Rust
 ## Instalación
 
 ### Prerequisitos
+
 - Node.js + pnpm
 - Rust + Cargo
 
@@ -62,22 +65,26 @@ pnpm install
 ```
 
 ### Desarrollo web (solo frontend)
+
 ```bash
 pnpm dev
 ```
 
 ### Desarrollo desktop (Tauri)
+
 ```bash
 pnpm tauri dev
 ```
 
 ### Build web (GitHub Pages)
+
 ```bash
 pnpm build
 # Output en docs/ (configurado para GitHub Pages)
 ```
 
 ### Build desktop
+
 ```bash
 pnpm tauri build
 ```
@@ -86,13 +93,13 @@ pnpm tauri build
 
 ## Pantallas implementadas
 
-| Pantalla | Descripción |
-|---|---|
-| Welcome | Vista de bienvenida con grid de features y lista de servidores |
-| Red Pública | Explorador de nodos geográficos con indicadores de latencia |
-| Servidor Privado | Formulario de conexión directa por IP:puerto |
-| Canal — Normal | Vista de canales de texto y voz con chat |
-| Canal — Competición | Modo de bajo consumo con grid de voz y métricas tácticas |
+| Pantalla            | Descripción                                                    |
+| ------------------- | -------------------------------------------------------------- |
+| Welcome             | Vista de bienvenida con grid de features y lista de servidores |
+| Red Pública         | Explorador de nodos geográficos con indicadores de latencia    |
+| Servidor Privado    | Formulario de conexión directa por IP:puerto                   |
+| Canal — Normal      | Vista de canales de texto y voz con chat                       |
+| Canal — Competición | Modo de bajo consumo con grid de voz y métricas tácticas       |
 
 ---
 
