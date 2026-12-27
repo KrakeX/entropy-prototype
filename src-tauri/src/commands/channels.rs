@@ -346,7 +346,7 @@ mod tests {
         });
 
         let handle = app.handle().clone();
-        connect_to_node(app.state::<AppState>(), handle, "127.0.0.1".to_string(), 0, node_port)
+        connect_to_node(app.state::<AppState>(), handle, "127.0.0.1".to_string(), 0, node_port, None)
             .await
             .expect("connect_to_node must succeed against the fake node");
 
@@ -424,7 +424,7 @@ mod tests {
         });
 
         let handle = app.handle().clone();
-        connect_to_node(app.state::<AppState>(), handle, "127.0.0.1".to_string(), 0, node_port)
+        connect_to_node(app.state::<AppState>(), handle, "127.0.0.1".to_string(), 0, node_port, None)
             .await
             .expect("connect_to_node must succeed against the fake node");
 
@@ -522,7 +522,7 @@ mod tests {
         });
 
         let handle = app.handle().clone();
-        connect_to_node(app.state::<AppState>(), handle, "127.0.0.1".to_string(), 0, node_port)
+        connect_to_node(app.state::<AppState>(), handle, "127.0.0.1".to_string(), 0, node_port, None)
             .await
             .expect("connect_to_node must succeed against the fake node");
 

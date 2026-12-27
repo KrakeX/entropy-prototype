@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use sha2::Digest;
 use quinn::{Connection, Endpoint, RecvStream, SendStream, ServerConfig};
 
 const ALPN_ENTROPY: &[u8] = b"entropy-signaling/0.1";
@@ -20,6 +21,9 @@ const ALPN_ENTROPY: &[u8] = b"entropy-signaling/0.1";
 pub struct FakeNode {
     endpoint: Endpoint,
     pub addr: std::net::SocketAddr,
+    /// Lowercase hex SHA-256 of the DER cert this node presents (what the
+    /// BFF publishes as `tls_cert_sha256`).
+    pub cert_sha256: String,
 }
 
 impl FakeNode {
@@ -30,6 +34,10 @@ impl FakeNode {
         let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("self-signed cert generation must succeed");
         let cert_der = certified_key.cert.der().to_vec();
+        let cert_sha256: String = sha2::Sha256::digest(&cert_der)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let key_der = certified_key.key_pair.serialize_der();
 
         let cert_chain = vec![rustls::pki_types::CertificateDer::from(cert_der)];
@@ -50,7 +58,7 @@ impl FakeNode {
             .expect("binding the fake node QUIC endpoint must succeed");
         let addr = endpoint.local_addr().expect("local_addr must succeed");
 
-        Self { endpoint, addr }
+        Self { endpoint, addr, cert_sha256 }
     }
 
     /// Accepts exactly one incoming connection and its first bidirectional

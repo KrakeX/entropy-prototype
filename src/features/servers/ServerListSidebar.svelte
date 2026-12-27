@@ -27,6 +27,7 @@
           ip: s.ip,
           port_udp: s.port_udp,
           port_quic: s.port_quic,
+          tls_cert_sha256: s.tls_cert_sha256 ?? null,
         }));
       }
       // Si result es null (modo web) o vacío, se mantiene mockServers

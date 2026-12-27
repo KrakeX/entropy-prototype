@@ -3,6 +3,7 @@ mod config;
 mod crypto;
 mod signaling;
 mod state;
+mod transport_policy;
 #[cfg(test)]
 mod test_support;
 mod voice;

@@ -45,11 +45,12 @@ pub async fn connect_to_node<R: tauri::Runtime>(
     ip: String,
     port_udp: u16,
     port_quic: u16,
+    tls_cert_sha256: Option<String>,
 ) -> Result<ConnectionInfo, String> {
     tracing::info!("Connecting to node {}  udp={} quic={}", ip, port_udp, port_quic);
 
     // 1. Establecer conexión QUIC
-    let connection = quic_client::connect(&ip, port_quic)
+    let connection = quic_client::connect(&ip, port_quic, tls_cert_sha256.as_deref())
         .await
         .map_err(|e| format!("No se pudo conectar al nodo: {e}"))?;
 
@@ -485,7 +486,7 @@ mod tests {
         let (join_tx, join_rx) = oneshot::channel();
         *app.state::<AppState>().pending_join.lock().await = Some(join_tx);
 
-        connect_to_node(app.state::<AppState>(), handle, "127.0.0.1".to_string(), 0, node_addr.port())
+        connect_to_node(app.state::<AppState>(), handle, "127.0.0.1".to_string(), 0, node_addr.port(), None)
             .await
             .expect("connect_to_node must succeed against the fake node");
 

@@ -14,6 +14,9 @@ struct BffConnectionInfo {
     status: String,
     load_percent: u8,
     estimated_latency_ms: Option<u32>,
+    /// SHA-256 (hex) del certificado QUIC del nodo; ausente en nodos antiguos.
+    #[serde(default)]
+    tls_cert_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +31,7 @@ pub struct ServerInfo {
     pub ip: String,
     pub port_udp: u16,
     pub port_quic: u16,
+    pub tls_cert_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +56,25 @@ pub struct ServerDetails {
     pub channels_voice: Vec<VoiceChannelPreview>,
 }
 
+fn map_bff_servers(nodes: Vec<BffConnectionInfo>) -> Vec<ServerInfo> {
+    nodes
+        .into_iter()
+        .map(|n| ServerInfo {
+            id: n.node_id.clone(),
+            name: format!("{} — {}", n.node_type, n.region),
+            region: n.region,
+            player_count: n.load_percent as u32,
+            max_players: 100,
+            ping_ms: n.estimated_latency_ms.unwrap_or(0),
+            server_type: n.node_type,
+            ip: n.address,
+            port_udp: n.voice_port,
+            port_quic: n.signaling_port,
+            tls_cert_sha256: n.tls_cert_sha256,
+        })
+        .collect()
+}
+
 /// Obtiene la lista de servidores disponibles desde el BFF.
 #[tauri::command]
 pub async fn fetch_server_list(
@@ -62,10 +85,13 @@ pub async fn fetch_server_list(
         Some(session) => session.bff_url.clone(),
         None => state.bff_url.clone(),
     };
+    let bff_url = crate::transport_policy::validate_bff_url(&bff_url)?;
     let url = format!("{bff_url}/servers");
     tracing::info!("Fetching server list from BFF: {}", url);
 
-    let response = reqwest::get(&url)
+    let response = crate::transport_policy::http_client()
+        .get(&url)
+        .send()
         .await
         .map_err(|e| format!("HTTP request failed: {e}"))?;
 
@@ -80,21 +106,7 @@ pub async fn fetch_server_list(
         .await
         .map_err(|e| format!("Failed to parse BFF response: {e}"))?;
 
-    let servers = nodes
-        .into_iter()
-        .map(|n| ServerInfo {
-            id: n.node_id.clone(),
-            name: format!("{} — {}", n.node_type, n.region),
-            region: n.region,
-            player_count: n.load_percent as u32,
-            max_players: 100,
-            ping_ms: n.estimated_latency_ms.unwrap_or(0),
-            server_type: n.node_type,
-            ip: n.address,
-            port_udp: n.voice_port,
-            port_quic: n.signaling_port,
-        })
-        .collect();
+    let servers = map_bff_servers(nodes);
 
     Ok(servers)
 }
@@ -108,4 +120,27 @@ pub async fn fetch_server_details(
     tracing::info!("Fetching details for server {}", server_id);
     let _ = &state;
     Err("not implemented".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bff_entries_with_and_without_fingerprint_map_into_server_info() {
+        let json = r#"[
+          {"node_id":"a","address":"1.2.3.4","voice_port":7700,"signaling_port":7701,
+           "region":"sa","node_type":"Public","status":"Online","load_percent":10,
+           "estimated_latency_ms":5,"tls_cert_sha256":"ab12"},
+          {"node_id":"b","address":"1.2.3.5","voice_port":7700,"signaling_port":7701,
+           "region":"sa","node_type":"Public","status":"Online","load_percent":10,
+           "estimated_latency_ms":null}
+        ]"#;
+        let nodes: Vec<BffConnectionInfo> = serde_json::from_str(json).unwrap();
+        let servers = map_bff_servers(nodes);
+        assert_eq!(servers[0].tls_cert_sha256.as_deref(), Some("ab12"));
+        assert_eq!(servers[1].tls_cert_sha256, None);
+        let ui = serde_json::to_value(&servers[0]).unwrap();
+        assert_eq!(ui["tls_cert_sha256"], "ab12");
+    }
 }

@@ -44,10 +44,7 @@ impl From<&AuthSession> for SessionInfo {
 }
 
 fn http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .expect("cliente HTTP")
+    crate::transport_policy::http_client()
 }
 
 /// Extrae el mensaje `{"error": "..."}` del BFF, o el código HTTP.
@@ -128,12 +125,13 @@ pub async fn login_account(bff_url: &str, username: &str, password: &str) -> Res
     })
 }
 
-fn resolve_bff_url(state: &AppState, bff_url: Option<String>) -> String {
-    bff_url
+/// URL del BFF pedida por el usuario (o la configurada), validada contra la política
+/// de transporte antes de enviar cualquier credencial.
+fn resolve_bff_url(state: &AppState, bff_url: Option<String>) -> Result<String, String> {
+    let raw = bff_url
         .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| state.bff_url.clone())
-        .trim_end_matches('/')
-        .to_string()
+        .unwrap_or_else(|| state.bff_url.clone());
+    crate::transport_policy::validate_bff_url(&raw)
 }
 
 #[tauri::command]
@@ -143,7 +141,7 @@ pub async fn register(
     username: String,
     password: String,
 ) -> Result<SessionInfo, String> {
-    let url = resolve_bff_url(&state, bff_url);
+    let url = resolve_bff_url(&state, bff_url)?;
     register_account(&url, &username, &password).await
 }
 
@@ -154,7 +152,7 @@ pub async fn login(
     username: String,
     password: String,
 ) -> Result<SessionInfo, String> {
-    let url = resolve_bff_url(&state, bff_url);
+    let url = resolve_bff_url(&state, bff_url)?;
     let session = login_account(&url, &username, &password).await?;
     let info = SessionInfo::from(&session);
     tracing::info!(user_id = %session.user_id, "sesión iniciada");
@@ -171,4 +169,26 @@ pub async fn logout(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 pub async fn get_session(state: State<'_, AppState>) -> Result<Option<SessionInfo>, String> {
     Ok(state.auth.read().await.as_ref().map(SessionInfo::from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_bff_url_rejects_unencrypted_remote_bff_before_any_request() {
+        let state = AppState::new("http://localhost:7800".to_string());
+        let err = resolve_bff_url(&state, Some("http://bff.entropy.example".into())).unwrap_err();
+        assert!(err.contains("https://"), "{err}");
+    }
+
+    #[test]
+    fn resolve_bff_url_keeps_local_dev_bff_and_trims_trailing_slash() {
+        let state = AppState::new("http://localhost:7800".to_string());
+        assert_eq!(resolve_bff_url(&state, None).unwrap(), "http://localhost:7800");
+        assert_eq!(
+            resolve_bff_url(&state, Some("https://bff.entropy.example/".into())).unwrap(),
+            "https://bff.entropy.example"
+        );
+    }
 }

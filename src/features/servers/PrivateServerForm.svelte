@@ -4,6 +4,7 @@
 
   let privateServerIP = $state("");
   let privateServerPort = $state("7700");
+  let privateServerFingerprint = $state("");
   let connecting = $state(false);
   let connectError = $state(null);
 
@@ -12,6 +13,8 @@
 
     const portUdp = parseInt(privateServerPort) || 7700;
     const portQuic = portUdp + 1; // por convención: signaling = voice + 1
+
+    const tlsCertSha256 = privateServerFingerprint.trim() || null;
 
     connecting = true;
     connectError = null;
@@ -23,6 +26,7 @@
           ip: privateServerIP.trim(),
           portUdp,
           portQuic,
+          tlsCertSha256,
         },
         null,
       );
@@ -39,6 +43,7 @@
           ip: privateServerIP,
           port_udp: portUdp,
           port_quic: portQuic,
+          tls_cert_sha256: tlsCertSha256,
         };
       } else {
         connectError = "Función solo disponible en la app de escritorio.";
@@ -75,6 +80,18 @@
         <input class="form-input text-center" type="text" bind:value={privateServerPort} />
         <div class="input-underline"></div>
       </div>
+    </div>
+  </div>
+  <div class="form-group fingerprint-group">
+    <label class="form-label">Huella del certificado (SHA-256)</label>
+    <div class="input-wrap">
+      <input
+        class="form-input"
+        type="text"
+        placeholder="64 caracteres hexadecimales (opcional en desarrollo)"
+        bind:value={privateServerFingerprint}
+      />
+      <div class="input-underline"></div>
     </div>
   </div>
   <div class="info-banner">
@@ -129,6 +146,9 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+  .fingerprint-group {
+    margin-bottom: 24px;
   }
   .form-label {
     font-family: var(--font-label);
