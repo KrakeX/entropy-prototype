@@ -98,7 +98,7 @@ async fn handshake(
     let hello = ClientMessage::Hello(HelloMessage {
         user_id,
         protocol_version: entropy_protocol::constants::PROTOCOL_VERSION,
-        session_token: session.token.clone(),
+        session_token: session.session_token.clone(),
     });
 
     quic_client::send_framed(&mut send, &hello)
@@ -144,7 +144,7 @@ async fn finish_connect<R: tauri::Runtime>(
     port_udp: u16,
     port_quic: u16,
 ) -> ConnectionInfo {
-    let my_token = session.token.clone();
+    let my_identity_token = session.identity_token.clone();
 
     // Persistir el user_id EXACTO enviado en Hello: el SFU aprende la
     // dirección UDP y excluye al emisor propio keyed por este id, así que
@@ -187,7 +187,7 @@ async fn finish_connect<R: tauri::Runtime>(
             match quic_client::recv_framed(&mut recv).await {
                 Ok(bytes) => match serde_json::from_slice::<ServerMessage>(&bytes) {
                     Ok(server_msg) => {
-                        let dispatched = dispatch_server_message(server_msg, &pending_join, &e2e, &my_token).await;
+                        let dispatched = dispatch_server_message(server_msg, &pending_join, &e2e, &my_identity_token).await;
                         if let Some(joined) = dispatched.joined {
                             if let Err(e) = app.emit(EVENT_VOICE_JOINED, &joined) {
                                 tracing::warn!(error = %e, "failed to emit voice://joined event");
@@ -335,7 +335,7 @@ pub(crate) async fn dispatch_server_message(
     msg: ServerMessage,
     pending_join: &Mutex<Option<oneshot::Sender<JoinedChannelMessage>>>,
     e2e: &std::sync::Mutex<Option<E2eChannel>>,
-    my_token: &str,
+    my_identity_token: &str,
 ) -> Dispatched {
     match msg {
         ServerMessage::JoinedChannel(joined) => {
@@ -360,7 +360,7 @@ pub(crate) async fn dispatch_server_message(
             };
             let channel_id = channel.channel_id();
             let now = chrono::Utc::now().timestamp();
-            match crate::crypto::e2e_client::on_key_exchange(channel, channel_id, my_token, &kex, now) {
+            match crate::crypto::e2e_client::on_key_exchange(channel, channel_id, my_identity_token, &kex, now) {
                 Ok(outgoing) => Dispatched { joined: None, outgoing },
                 Err(e) => {
                     tracing::warn!(error = %e, "intercambio de claves rechazado");

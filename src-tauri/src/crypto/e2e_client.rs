@@ -5,7 +5,7 @@
 //! sin red, y la escritura queda en un solo lugar (`commands`).
 //!
 //! Flujo (ver `entropy_protocol::e2e`):
-//! 1. Al unirme, envío `Offer` con mi token a cada participante existente.
+//! 1. Al unirme, envío `Offer` con mi token de identidad (nunca el de sesión) a cada participante existente.
 //! 2. Al recibir un `Offer`, verifico el token del otro, respondo `Answer` con el
 //!    mío y le envío mi clave de emisor envuelta.
 //! 3. Al recibir un `Answer`, verifico su token y le envío mi clave de emisor.
@@ -35,7 +35,7 @@ fn kex(
 }
 
 /// Paso 1: ofertas para los participantes que ya estaban en el canal.
-pub fn offers_for(channel_id: ChannelId, my_token: &str, peers: &[UserId]) -> Vec<ClientMessage> {
+pub fn offers_for(channel_id: ChannelId, my_identity_token: &str, peers: &[UserId]) -> Vec<ClientMessage> {
     peers
         .iter()
         .map(|&peer| {
@@ -43,7 +43,7 @@ pub fn offers_for(channel_id: ChannelId, my_token: &str, peers: &[UserId]) -> Ve
                 channel_id,
                 peer,
                 KeyExchangeType::Offer,
-                KeyExchangePayload::Identity { token: my_token.to_string() },
+                KeyExchangePayload::Identity { token: my_identity_token.to_string() },
             )
         })
         .collect()
@@ -53,7 +53,7 @@ pub fn offers_for(channel_id: ChannelId, my_token: &str, peers: &[UserId]) -> Ve
 pub fn on_key_exchange(
     e2e: &mut E2eChannel,
     channel_id: ChannelId,
-    my_token: &str,
+    my_identity_token: &str,
     msg: &KeyExchangeMessage,
     now: i64,
 ) -> anyhow::Result<Vec<ClientMessage>> {
@@ -71,7 +71,7 @@ pub fn on_key_exchange(
                     channel_id,
                     peer,
                     KeyExchangeType::Answer,
-                    KeyExchangePayload::Identity { token: my_token.to_string() },
+                    KeyExchangePayload::Identity { token: my_identity_token.to_string() },
                 ));
             }
             out.push(kex(channel_id, peer, KeyExchangeType::SenderKey, e2e.wrapped_own_key_for(peer)?));
@@ -100,7 +100,7 @@ pub fn on_user_left(e2e: &mut E2eChannel, channel_id: ChannelId, peer: UserId) -
 mod tests {
     use super::*;
     use entropy_protocol::{
-        auth::{sign_token, signing_key_from_secret, SessionClaims},
+        auth::{sign_identity_token, signing_key_from_secret, IdentityClaims},
         e2e::E2eIdentity,
         voice::{VoiceFlags, VoiceHeader},
     };
@@ -117,9 +117,9 @@ mod tests {
         let id = UserId::new();
         let identity = E2eIdentity::generate();
         let key = signing_key_from_secret(SECRET).unwrap();
-        let token = sign_token(
+        let token = sign_identity_token(
             &key,
-            &SessionClaims { sub: id, username: "u".into(), e2e_pk: identity.public_key_b64(), iat: 0, exp: i64::MAX },
+            &IdentityClaims { sub: id, username: "u".into(), e2e_pk: identity.public_key_b64(), iat: 0, exp: i64::MAX },
         );
         Peer { id, token, e2e: E2eChannel::new(identity, id, channel, key.verifying_key()) }
     }

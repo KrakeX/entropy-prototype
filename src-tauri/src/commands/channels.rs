@@ -99,7 +99,7 @@ pub async fn join_voice_channel(
     state.trace(|| format!("keys_installed:{cid}"));
 
     let mut join_sent = false;
-    let result = join_inner(&state, cid, channel_id, &auth.token, &mut join_sent).await;
+    let result = join_inner(&state, cid, channel_id, &auth.identity_token, &mut join_sent).await;
     if result.is_err() {
         // Un join fallido no deja sesión, claves, canal ni join pendiente; si el
         // nodo ya recibió JoinChannel, se le avisa la salida.
@@ -115,7 +115,7 @@ async fn join_inner(
     state: &State<'_, AppState>,
     cid: entropy_protocol::types::ChannelId,
     channel_id: String,
-    my_token: &str,
+    my_identity_token: &str,
     join_sent: &mut bool,
 ) -> Result<ChannelInfo, String> {
     // Install the pending_join sender BEFORE writing JoinChannel — the
@@ -179,7 +179,7 @@ async fn join_inner(
     // Intercambio de claves: ofertas a quienes ya estaban en el canal. Sus
     // respuestas (Answer + SenderKey) las procesa el despachador de connection.rs.
     let peers: Vec<_> = joined.existing_participants.iter().map(|p| p.user_id).collect();
-    let offers = offers_for(cid, my_token, &peers);
+    let offers = offers_for(cid, my_identity_token, &peers);
     send_all(&state.quic_send, &offers)
         .await
         .map_err(|e| format!("error enviando ofertas de cifrado: {e}"))?;
@@ -796,5 +796,58 @@ mod tests {
         }
         assert!(probe.stopped());
         assert_no_voice_state(&app.state::<AppState>()).await;
+    }
+
+    /// S5: a channel peer only ever receives the identity token, both when we
+    /// offer (joining) and when we answer (somebody else joins).
+    #[tokio::test]
+    async fn peers_receive_the_identity_token_and_never_the_session_token() {
+        use crate::test_support::{connect, make_test_app_without_audio, recv_framed, send_framed, FakeNode};
+        use entropy_protocol::e2e::KeyExchangePayload;
+        use entropy_protocol::messages::{KeyExchangeMessage, KeyExchangeType};
+
+        fn identity_token_in(msg: ClientMessage, expected: KeyExchangeType) -> String {
+            let ClientMessage::KeyExchange(kex) = msg else { panic!("expected KeyExchange, got {msg:?}") };
+            assert_eq!(kex.exchange_type, expected);
+            match KeyExchangePayload::decode(&kex.payload).unwrap() {
+                KeyExchangePayload::Identity { token } => token,
+                other => panic!("expected Identity, got {other:?}"),
+            }
+        }
+
+        let app = make_test_app_without_audio();
+        let mine = app.state::<AppState>().auth.read().await.clone().unwrap();
+        // Same test BFF key, another user.
+        let peer = crate::test_support::fake_auth_session();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        let channel = ChannelId::new();
+
+        let (joined, _) = tokio::join!(join_voice_channel(app.state::<AppState>(), channel.to_string()), async {
+            assert!(matches!(side.next(5).await, ClientMessage::JoinChannel(_)));
+            let reply = ServerMessage::JoinedChannel(JoinedChannelMessage {
+                channel_id: channel,
+                channel_type: ChannelType::Voice,
+                existing_participants: vec![UserInfo { user_id: peer.user_id, username: "peer".into() }],
+            });
+            send_framed(&mut side.send, &reply).await;
+        });
+        joined.expect("join");
+        assert_eq!(identity_token_in(side.next(5).await, KeyExchangeType::Offer), mine.identity_token);
+
+        let offer = ServerMessage::KeyExchangeRelay(KeyExchangeMessage {
+            target_user_id: mine.user_id,
+            sender_user_id: Some(peer.user_id),
+            channel_id: channel,
+            exchange_type: KeyExchangeType::Offer,
+            payload: KeyExchangePayload::Identity { token: peer.identity_token.clone() }.encode(),
+        });
+        send_framed(&mut side.send, &offer).await;
+        let answer: ClientMessage = tokio::time::timeout(Duration::from_secs(5), recv_framed(&mut side.recv))
+            .await
+            .expect("the client must answer the offer");
+        assert_eq!(identity_token_in(answer, KeyExchangeType::Answer), mine.identity_token);
+        assert_ne!(mine.identity_token, mine.session_token);
     }
 }

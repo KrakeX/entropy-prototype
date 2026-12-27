@@ -129,9 +129,13 @@ pub fn fake_auth_session() -> crate::commands::auth::AuthSession {
     let key = auth::signing_key_from_secret("secreto-del-bff-de-pruebas-del-cliente-32").unwrap();
     let identity = E2eIdentity::generate();
     let user_id = UserId::new();
-    let token = auth::sign_token(
+    let session_token = auth::sign_session_token(
         &key,
-        &auth::SessionClaims {
+        &auth::SessionClaims { sub: user_id, username: "tester".into(), iat: 0, exp: i64::MAX },
+    );
+    let identity_token = auth::sign_identity_token(
+        &key,
+        &auth::IdentityClaims {
             sub: user_id,
             username: "tester".into(),
             e2e_pk: identity.public_key_b64(),
@@ -142,7 +146,8 @@ pub fn fake_auth_session() -> crate::commands::auth::AuthSession {
     crate::commands::auth::AuthSession {
         user_id,
         username: "tester".into(),
-        token,
+        session_token,
+        identity_token,
         identity,
         bff_key: key.verifying_key(),
         bff_url: "http://localhost:0".into(),

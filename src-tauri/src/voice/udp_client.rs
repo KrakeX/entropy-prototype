@@ -595,14 +595,14 @@ mod tests {
 
     /// Dos participantes con claves intercambiadas, como tras un join real.
     fn paired_channels() -> (UserId, StdMutex<Option<E2eChannel>>, UserId, StdMutex<Option<E2eChannel>>, ChannelId) {
-        use entropy_protocol::auth::{sign_token, signing_key_from_secret, SessionClaims};
+        use entropy_protocol::auth::{sign_identity_token, signing_key_from_secret, IdentityClaims};
         use entropy_protocol::e2e::{E2eIdentity, KeyExchangePayload};
         let key = signing_key_from_secret("secreto-del-bff-de-pruebas-del-cliente-32").unwrap();
         let channel = ChannelId::new();
         let mk = || {
             let id = UserId::new();
             let identity = E2eIdentity::generate();
-            let token = sign_token(&key, &SessionClaims { sub: id, username: "u".into(), e2e_pk: identity.public_key_b64(), iat: 0, exp: i64::MAX });
+            let token = sign_identity_token(&key, &IdentityClaims { sub: id, username: "u".into(), e2e_pk: identity.public_key_b64(), iat: 0, exp: i64::MAX });
             (id, token, E2eChannel::new(identity, id, channel, key.verifying_key()))
         };
         let (a_id, a_tok, mut a) = mk();

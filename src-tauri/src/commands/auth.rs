@@ -22,9 +22,11 @@ use crate::state::AppState;
 pub struct AuthSession {
     pub user_id: UserId,
     pub username: String,
-    /// Token firmado por el BFF; va en `Hello` y en las ofertas E2E.
-    pub token: String,
-    /// Par de claves X25519 certificado en el token.
+    /// Credencial de sesión: va SOLO en `Hello`, nunca a otro usuario.
+    pub session_token: String,
+    /// Certifica nuestra clave X25519 ante los demás; va en las ofertas E2E.
+    pub identity_token: String,
+    /// Par de claves X25519 certificado en `identity_token`.
     pub identity: E2eIdentity,
     /// Clave pública del BFF para verificar los tokens de los demás.
     pub bff_key: VerifyingKey,
@@ -106,20 +108,39 @@ pub async fn login_account(bff_url: &str, username: &str, password: &str) -> Res
         return Err(bff_error(resp).await);
     }
     let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let token = body["session_token"].as_str().unwrap_or_default().to_string();
+    session_from_login(&body, identity, bff_key, bff_url, chrono::Utc::now().timestamp())
+}
 
-    // Verificar localmente lo que el BFF certificó: el token debe ser válido y llevar
-    // NUESTRA clave pública. Si no, no lo usamos.
-    let claims = auth::verify_token(&bff_key, &token, chrono::Utc::now().timestamp())
-        .map_err(|e| format!("El BFF entregó un token inválido: {e}"))?;
-    if claims.e2e_pk != identity.public_key_b64() {
+/// Arma la sesión con la respuesta de `/auth/login`, verificando localmente lo que
+/// el BFF certificó: cada token debe ser válido y de su tipo, ambos del mismo
+/// usuario, y el de identidad debe llevar NUESTRA clave pública.
+fn session_from_login(
+    body: &serde_json::Value,
+    identity: E2eIdentity,
+    bff_key: VerifyingKey,
+    bff_url: &str,
+    now: i64,
+) -> Result<AuthSession, String> {
+    let token = |field: &str| body[field].as_str().unwrap_or_default().to_string();
+    let session_token = token("session_token");
+    let identity_token = token("identity_token");
+
+    let session = auth::verify_session_token(&bff_key, &session_token, now)
+        .map_err(|e| format!("El BFF entregó un token de sesión inválido: {e}"))?;
+    let certified = auth::verify_identity_token(&bff_key, &identity_token, now)
+        .map_err(|e| format!("El BFF entregó un token de identidad inválido: {e}"))?;
+    if certified.sub != session.sub {
+        return Err("Los tokens del BFF pertenecen a usuarios distintos".into());
+    }
+    if certified.e2e_pk != identity.public_key_b64() {
         return Err("El token no certifica la clave de cifrado de este dispositivo".into());
     }
 
     Ok(AuthSession {
-        user_id: claims.sub,
-        username: claims.username,
-        token,
+        user_id: session.sub,
+        username: session.username,
+        session_token,
+        identity_token,
         identity,
         bff_key,
         bff_url: bff_url.to_string(),
@@ -194,6 +215,50 @@ mod tests {
             resolve_bff_url(&state, Some("https://bff.entropy.example/".into())).unwrap(),
             "https://bff.entropy.example"
         );
+    }
+
+    fn login_body(sub: UserId, identity_sub: UserId, e2e_pk: String) -> (serde_json::Value, VerifyingKey) {
+        let key = auth::signing_key_from_secret("secreto-del-bff-de-pruebas-del-cliente-32").unwrap();
+        let session = auth::SessionClaims { sub, username: "ana".into(), iat: 0, exp: 100 };
+        let identity = auth::IdentityClaims { sub: identity_sub, username: "ana".into(), e2e_pk, iat: 0, exp: 100 };
+        let body = json!({
+            "session_token": auth::sign_session_token(&key, &session),
+            "identity_token": auth::sign_identity_token(&key, &identity),
+        });
+        (body, key.verifying_key())
+    }
+
+    /// S5: login keeps both credentials, each verified as its own type.
+    #[test]
+    fn login_keeps_both_credentials() {
+        let (user, identity) = (UserId::new(), E2eIdentity::generate());
+        let (body, key) = login_body(user, user, identity.public_key_b64());
+
+        let session = session_from_login(&body, identity, key, "https://bff", 1).unwrap();
+
+        assert_eq!(session.user_id, user);
+        assert_eq!(session.session_token, body["session_token"]);
+        assert_eq!(session.identity_token, body["identity_token"]);
+    }
+
+    /// S5: a BFF answer that is missing, swaps or mixes credentials is refused.
+    #[test]
+    fn login_refuses_missing_swapped_or_mismatched_credentials() {
+        let (user, identity) = (UserId::new(), E2eIdentity::generate());
+        let pk = identity.public_key_b64();
+        let refused = |body: &serde_json::Value, key| {
+            session_from_login(body, identity.clone(), key, "https://bff", 1).is_err()
+        };
+        let (body, key) = login_body(user, user, pk.clone());
+
+        let without_identity = json!({ "session_token": body["session_token"] });
+        assert!(refused(&without_identity, key), "an old BFF without identity_token");
+        let swapped = json!({ "session_token": body["identity_token"], "identity_token": body["session_token"] });
+        assert!(refused(&swapped, key), "swapped types");
+        let (other_user, key) = login_body(user, UserId::new(), pk);
+        assert!(refused(&other_user, key), "identity of another user");
+        let (other_pk, key) = login_body(user, user, E2eIdentity::generate().public_key_b64());
+        assert!(refused(&other_pk, key), "certifies another device's key");
     }
 
     /// S3: logout stops voice and clears the connection as well as the session.
