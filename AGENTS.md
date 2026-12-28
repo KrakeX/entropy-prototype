@@ -38,3 +38,9 @@ release. Add a tool name to select part of the graph. For example, run
 - [ ] If setup, runtime, or package-manager behavior looks wrong, run `vp env doctor` and include its output when asking for help.
 
 <!--VITE PLUS END-->
+
+## Changelog and versions
+
+- Every push with functionality must include its entry in `CHANGELOG.md`, in the same push and on any branch.
+- If the change touches the contract with the server, update `COMPATIBILITY.md` in both repositories.
+- Version numbers follow `VERSIONING.md` (`vX.Y.Z`).

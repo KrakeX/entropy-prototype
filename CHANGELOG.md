@@ -32,6 +32,7 @@ Rama `feat/voice-hardening`. Requiere el servidor v1.0.0.
 - Cambiar de canal cierra por completo la sesión de voz anterior.
 - Si el nodo se desconecta, la voz y la pantalla vuelven a su estado inicial.
 - Una respuesta tardía del nodo ya no muestra como unido un canal al que no se entró.
+- Quien se reconecta a un canal mientras se intercambian las claves ya no queda sin que lo escuchen.
 
 ### Seguridad
 
