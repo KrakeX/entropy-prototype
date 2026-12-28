@@ -113,8 +113,9 @@ impl ServerCertVerifier for PinVerifier {
 }
 
 /// Decide qué verificador usar según la huella publicada y el modo del build.
+/// Una huella vacía o en blanco cuenta como ausente.
 fn build_verifier(expected_sha256: Option<&str>, mode: Mode) -> Result<PinVerifier> {
-    match expected_sha256 {
+    match expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Ok(PinVerifier::new(Some(parse_fingerprint(raw)?))),
         None => match mode {
             Mode::Production => anyhow::bail!(
@@ -270,7 +271,7 @@ mod tests {
         let node = FakeNode::bind().await;
         let (port, fp) = (node.addr.port(), node.cert_sha256.clone());
         let _h = serve(node);
-        for bad in ["", "zz", &fp[..63], &format!("{fp}00"), &"g".repeat(64)] {
+        for bad in ["zz", &fp[..63], &format!("{fp}00"), &"g".repeat(64)] {
             assert!(
                 connect("127.0.0.1", port, Some(bad)).await.is_err(),
                 "malformed fingerprint {bad:?} must be refused"
@@ -377,5 +378,19 @@ mod pinning_attack_tests {
         let result =
             connect_to_rogue_node(vec![impostor, pinned.clone()], impostor_key, &sha256_hex(&pinned)).await;
         assert!(result.is_err(), "{result:?}");
+    }
+}
+
+#[cfg(test)]
+mod blank_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn blank_fingerprint_is_treated_as_missing() {
+        for blank in ["", "   "] {
+            assert!(build_verifier(Some(blank), Mode::Development).is_ok(), "{blank:?}");
+            let err = build_verifier(Some(blank), Mode::Production).err().unwrap().to_string();
+            assert!(err.contains("no publicó la huella"), "{blank:?}: {err}");
+        }
     }
 }
