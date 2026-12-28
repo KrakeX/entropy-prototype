@@ -6,6 +6,10 @@ Registro de los cambios de este proyecto. Sigue el formato de [Keep a Changelog]
 
 ## [Sin publicar]
 
+## [v0.2.1-beta.1] - 2026-12-28
+
+Versión de prueba de los instaladores. Tiene las mismas funciones y la misma compatibilidad que la v0.2.0.
+
 ### Agregado
 
 - Lineamientos de versionamiento, matriz de compatibilidad y este changelog.

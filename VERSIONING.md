@@ -81,4 +81,4 @@ Una versión publicada no se modifica: si algo falla, se publica otro patch.
 
 ## Estado inicial
 
-Las versiones anteriores a este documento se asignaron de forma retroactiva a partir del historial. No tienen tag, y los archivos del proyecto todavía declaran `0.1.0` (`0.0.0` en `package.json`). El primer número que debe coincidir en todos lados es el de la próxima versión que se publique.
+Las versiones anteriores a este documento se asignaron de forma retroactiva a partir del historial. No tienen tag. El primer número que coincide en todos los archivos es `0.2.1-beta.1`, la versión de prueba de los instaladores.
