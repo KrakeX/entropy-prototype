@@ -10,6 +10,12 @@ Registro de los cambios de este proyecto. Sigue el formato de [Keep a Changelog]
 
 - Lineamientos de versionamiento, matriz de compatibilidad y este changelog.
 - Control automático en cada pull request: falla si hay funcionalidad nueva sin su entrada en el changelog.
+- Instaladores para Windows y macOS en GitHub Releases, generados al subir un tag.
+
+### Corregido
+
+- La aplicación empaquetada incluye sus iconos y carga la interfaz desde su propia ruta, no la de GitHub Pages.
+- En macOS, la aplicación empaquetada puede pedir permiso para usar el micrófono.
 
 ## [v1.0.0] - En validación
 
