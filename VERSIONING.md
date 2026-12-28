@@ -50,7 +50,7 @@ La versión del protocolo (`PROTOCOL_VERSION` en `entropy-protocol`) es **otro n
 
 ### En cada push de funcionalidad
 
-1. Agregar la entrada en `CHANGELOG.md`, en `[Sin publicar]` o en la versión en desarrollo a la que pertenece.
+1. Agregar la entrada en `CHANGELOG.md`. Si la rama es la de una versión que ya tiene sección propia y no está publicada, va en esa sección. En cualquier otro caso, va en `[Sin publicar]`.
 2. Usar la categoría que corresponda: `Agregado`, `Cambiado`, `Corregido`, `Eliminado` o `Seguridad`.
 3. Escribir qué cambia para quien usa o despliega el proyecto, no cómo se implementó.
 4. Si cambia el contrato, marcar **Incompatible** cuando corresponda y actualizar `COMPATIBILITY.md` en los dos repositorios.
@@ -59,7 +59,11 @@ La versión del protocolo (`PROTOCOL_VERSION` en `entropy-protocol`) es **otro n
 
 En cada pull request, el workflow `changelog` falla si hay cambios de funcionalidad y `CHANGELOG.md` no tiene líneas nuevas.
 
-- No cuentan como funcionalidad: archivos `.md`, `docs/`, `openspec/`, `odd/`, `.github/`, archivos de prueba separados y configuración del editor o de las herramientas de trabajo.
+- No cuentan como funcionalidad, y son los únicos exentos:
+  - documentación: `*.md`, `docs/`, `openspec/`, `odd/`;
+  - pruebas en archivos separados: `*.test.js`, `tests.rs` y carpetas `tests/`, dentro de otra carpeta;
+  - herramientas: `.github/`, `.atl/`, `.vite-hooks/`, `.gitignore`, `scripts/check-changelog.sh` y su prueba.
+- La lista está en `scripts/check-changelog.sh`. Si cambia, actualizar también esta sección y `scripts/check-changelog.test.sh`.
 - Si el cambio toca código pero no lo que hace (formato, tests dentro del mismo archivo, refactor), agregar la etiqueta **`sin-changelog`** al pull request.
 - Para comprobarlo antes de subir: `scripts/check-changelog.sh origin/master`.
 

@@ -9,11 +9,12 @@ cd "$(git rev-parse --show-toplevel)"
 from="$(git merge-base "$base" HEAD)"
 changed="$(git -c core.quotePath=false diff --name-only --no-renames "$from" HEAD)"
 
+# Archivos exentos. Si cambia esta lista, actualizar VERSIONING.md y check-changelog.test.sh.
 functional=()
 while IFS= read -r file; do
   case "$file" in
     "" | *.md | docs/* | openspec/* | odd/* | .github/* | .atl/* | .vite-hooks/*) ;;
-    .gitignore | */.gitignore | scripts/check-changelog.sh) ;;
+    .gitignore | */.gitignore | scripts/check-changelog.sh | scripts/check-changelog.test.sh) ;;
     *.test.js | */tests.rs | */tests/*) ;;
     *) functional+=("$file") ;;
   esac
