@@ -7,10 +7,17 @@ vi.mock("../utils/tauri.js", () => ({
   isTauri: () => tauri,
 }));
 
+const resetVoiceState = vi.fn();
+const refreshConnection = vi.fn();
+vi.mock("./voiceJoin.svelte.js", () => ({ resetVoiceState: () => resetVoiceState() }));
+vi.mock("./connection.svelte.js", () => ({ refresh: () => refreshConnection() }));
+
 const { session, login, register, logout, loadSession } = await import("./session.svelte.js");
 
 beforeEach(() => {
   invokeMock.mockReset();
+  resetVoiceState.mockReset();
+  refreshConnection.mockReset();
   tauri = true;
   session.user = null;
   session.error = "";
@@ -33,6 +40,22 @@ describe("session store", () => {
     expect(await login("http://bff", "ana", "mala")).toBe(false);
     expect(session.user).toBeNull();
     expect(session.error).toBe("credenciales inválidas");
+  });
+
+  it("un login exitoso reinicia el estado de voz y de conexión (el backend cerró la conexión anterior)", async () => {
+    invokeMock.mockResolvedValueOnce({ user_id: "u3", username: "eva" });
+    expect(await login("http://bff", "eva", "contraseña-larga")).toBe(true);
+    expect(resetVoiceState).toHaveBeenCalledTimes(1);
+    expect(refreshConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it("un login fallido no toca el estado de voz ni de conexión", async () => {
+    session.user = { user_id: "u1", username: "ana" };
+    invokeMock.mockRejectedValueOnce("credenciales inválidas");
+    expect(await login("http://bff", "eva", "mala")).toBe(false);
+    expect(session.user).toEqual({ user_id: "u1", username: "ana" });
+    expect(resetVoiceState).not.toHaveBeenCalled();
+    expect(refreshConnection).not.toHaveBeenCalled();
   });
 
   it("register crea la cuenta y luego inicia sesión", async () => {

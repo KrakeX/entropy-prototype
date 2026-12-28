@@ -4,6 +4,8 @@
 //! - `login`: genera una identidad X25519 nueva para esta sesión, la envía al BFF y
 //!   recibe un token firmado que certifica `user_id`, `username` y esa clave pública.
 //!   También descarga la clave pública del BFF para verificar los tokens de los demás.
+//!   Si sale bien, antes de instalar la sesión nueva cierra la voz y la conexión al
+//!   nodo que hubiera; si falla, no toca nada.
 //! - `logout`: cierra la voz y la conexión al nodo y olvida la sesión local (el token
 //!   expira solo en el BFF).
 //!
@@ -175,8 +177,16 @@ pub async fn login(
     password: String,
 ) -> Result<SessionInfo, String> {
     let url = resolve_bff_url(&state, bff_url)?;
+    // La petición al BFF va sin el lock del ciclo de vida; si falla, nada cambia.
     let session = login_account(&url, &username, &password).await?;
     let info = SessionInfo::from(&session);
+
+    // Una sesión nueva cierra antes la conexión y la voz vivas: su loop de
+    // recepción seguiría respondiendo con el token de identidad anterior.
+    let _lifecycle = state.lifecycle.lock().await;
+    if let Err(e) = crate::commands::connection::teardown_connection(&state).await {
+        tracing::warn!(error = %e, "error cerrando la conexión de la sesión anterior");
+    }
     tracing::info!(user_id = %session.user_id, "sesión iniciada");
     *state.auth.write().await = Some(session);
     Ok(info)
@@ -282,5 +292,160 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), side.conn.closed())
             .await
             .expect("logout must close the node connection");
+    }
+
+    // -----------------------------------------------------------------
+    // T9/A3: a new login closes the live connection and voice.
+    // -----------------------------------------------------------------
+
+    /// A local BFF over plain HTTP on loopback (allowed in debug builds). It
+    /// signs tokens for `user` with the test BFF key, or refuses the login.
+    /// While answering `/auth/login` it records whether `lifecycle` was free.
+    struct FakeBff {
+        url: String,
+        user: UserId,
+        lifecycle_free_during_login: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+    }
+
+    async fn fake_bff(accept: bool, lifecycle: std::sync::Arc<tokio::sync::Mutex<()>>) -> FakeBff {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let user = UserId::new();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_by_server = seen.clone();
+        tokio::spawn(async move {
+            let key = auth::signing_key_from_secret("secreto-del-bff-de-pruebas-del-cliente-32").unwrap();
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else { return };
+                let mut buf = Vec::new();
+                let (head_end, content_length) = loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = tcp.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the client closed the request early");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                            .unwrap_or(0);
+                        break (end + 4, length);
+                    }
+                };
+                while buf.len() < head_end + content_length {
+                    let mut chunk = [0u8; 4096];
+                    let n = tcp.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let request_line = String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == b'\r').unwrap()]).to_string();
+                let (status, body) = if request_line.starts_with("GET /auth/public-key") {
+                    ("200 OK", json!({ "public_key": auth::encode_verifying_key(&key.verifying_key()) }))
+                } else if request_line.starts_with("POST /auth/login") {
+                    *seen_by_server.lock().unwrap() = Some(lifecycle.try_lock().is_ok());
+                    if accept {
+                        let request: serde_json::Value = serde_json::from_slice(&buf[head_end..]).unwrap();
+                        let session = auth::SessionClaims { sub: user, username: "nueva".into(), iat: 0, exp: i64::MAX };
+                        let identity = auth::IdentityClaims {
+                            sub: user,
+                            username: "nueva".into(),
+                            e2e_pk: request["e2e_public_key"].as_str().unwrap().to_string(),
+                            iat: 0,
+                            exp: i64::MAX,
+                        };
+                        ("200 OK", json!({
+                            "session_token": auth::sign_session_token(&key, &session),
+                            "identity_token": auth::sign_identity_token(&key, &identity),
+                        }))
+                    } else {
+                        ("401 Unauthorized", json!({ "error": "credenciales inválidas" }))
+                    }
+                } else {
+                    ("404 Not Found", json!({ "error": "no existe" }))
+                };
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tcp.write_all(response.as_bytes()).await.unwrap();
+                let _ = tcp.shutdown().await;
+            }
+        });
+        FakeBff { url, user, lifecycle_free_during_login: seen }
+    }
+
+    /// T9/A3: after a successful login the previous live connection and voice
+    /// are closed (the receive loop must not keep the old identity token), and
+    /// only then the new session is installed. The BFF request runs without
+    /// holding `lifecycle`.
+    #[tokio::test]
+    async fn a_successful_login_closes_the_live_connection_and_voice_and_installs_the_new_session() {
+        use crate::test_support::{assert_no_connection_state, connect, join, make_test_app_without_audio, FakeNode};
+        use tauri::{Listener, Manager};
+        let app = make_test_app_without_audio();
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = closed.clone();
+        app.listen("connection://closed", move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        join(&app, &mut side, entropy_protocol::types::ChannelId::new()).await;
+        let state = app.state::<AppState>();
+        let probe = state.voice_session.lock().await.as_ref().unwrap().probe();
+        let bff = fake_bff(true, state.lifecycle.clone()).await;
+
+        let info = login(app.state::<AppState>(), Some(bff.url.clone()), "nueva".into(), "contraseña-larga".into())
+            .await
+            .expect("login");
+
+        assert_eq!(info.user_id, bff.user.to_string());
+        assert_eq!(*bff.lifecycle_free_during_login.lock().unwrap(), Some(true), "the request must not hold lifecycle");
+        assert!(probe.stopped(), "the old voice session must be stopped");
+        assert_no_connection_state(&state).await;
+        assert_eq!(state.auth.read().await.as_ref().map(|a| a.user_id), Some(bff.user), "the new session is installed");
+        match side.next(5).await {
+            entropy_protocol::messages::ClientMessage::LeaveChannel(_) => {}
+            other => panic!("the node must be told we left the channel, got {other:?}"),
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), side.conn.closed())
+            .await
+            .expect("the old node connection must be closed");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0, "closing it ourselves is not a node close");
+    }
+
+    /// T9/A3: a failed login leaves the current session, connection and voice as they were.
+    #[tokio::test]
+    async fn a_failed_login_leaves_the_session_connection_and_voice_untouched() {
+        use crate::test_support::{connect, join, make_test_app_without_audio, FakeNode};
+        use tauri::Manager;
+        let app = make_test_app_without_audio();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        let channel = entropy_protocol::types::ChannelId::new();
+        join(&app, &mut side, channel).await;
+        let state = app.state::<AppState>();
+        let before = state.auth.read().await.as_ref().map(|a| a.user_id);
+        let probe = state.voice_session.lock().await.as_ref().unwrap().probe();
+        let bff = fake_bff(false, state.lifecycle.clone()).await;
+
+        let err = login(app.state::<AppState>(), Some(bff.url.clone()), "nueva".into(), "mala".into())
+            .await
+            .expect_err("the BFF refused the login");
+
+        assert_eq!(err, "credenciales inválidas");
+        assert_eq!(*bff.lifecycle_free_during_login.lock().unwrap(), Some(true), "the request must not hold lifecycle");
+        assert_eq!(state.auth.read().await.as_ref().map(|a| a.user_id), before, "the session is unchanged");
+        assert!(!probe.stopped(), "voice keeps running");
+        assert_eq!(state.voice_session.lock().await.as_ref().map(|s| s.channel_id), Some(channel));
+        assert!(state.e2e.lock().unwrap().is_some(), "the channel keys stay");
+        assert_eq!(state.current_voice_channel.read().await.clone(), Some(channel.to_string()));
+        assert!(state.quic_connection.lock().await.is_some() && state.quic_send.lock().await.is_some());
+        assert!(crate::commands::connection::get_connection_status(app.state::<AppState>()).await.unwrap().connected);
+        assert!(side.silent_for(300).await, "nothing is sent to the node");
     }
 }

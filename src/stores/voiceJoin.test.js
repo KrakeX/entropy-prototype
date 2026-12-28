@@ -20,7 +20,7 @@ import {
   leaveVoiceChannel,
   toggleMute,
   toggleDeafen,
-  listenForVoiceJoinedEvent,
+  listenForVoiceClosed,
 } from "./voiceJoin.svelte.js";
 
 /**
@@ -162,9 +162,26 @@ describe("voiceJoin store — S4 voice controls", () => {
     expect(voiceJoin.status).toBe("joined");
   });
 
+  it("a voice://joined event does not mark as joined a state the user already left", async () => {
+    isTauri.mockReturnValue(true);
+    await listenForVoiceClosed();
+    invoke.mockResolvedValue(null);
+    await leaveVoiceChannel();
+    expect(voiceJoin.status).toBe("idle");
+
+    // A late event (for example, a reply the node sent before our leave).
+    listeners["voice://joined"]?.({
+      payload: { channel_id: "abc", channel_type: "Voice", existing_participants: [] },
+    });
+
+    expect(voiceJoin.status).toBe("idle");
+    expect(voiceJoin.channelInfo).toBeNull();
+    isTauri.mockReturnValue(false);
+  });
+
   it("connection://closed resets the voice state", async () => {
     isTauri.mockReturnValue(true);
-    await listenForVoiceJoinedEvent();
+    await listenForVoiceClosed();
     expect(listeners["connection://closed"]).toBeTypeOf("function");
     listeners["connection://closed"]({ payload: null });
     expect(voiceJoin.status).toBe("idle");

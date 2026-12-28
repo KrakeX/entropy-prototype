@@ -2,9 +2,9 @@ use entropy_protocol::e2e::E2eChannel;
 use entropy_protocol::messages::{ClientMessage, ErrorCode, HelloMessage, JoinedChannelMessage, ServerMessage};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::Mutex;
 use crate::signaling::quic_client;
-use crate::state::{AppState, NodeConnection};
+use crate::state::{AppState, NodeConnection, PendingJoin};
 
 /// Payload de `voice://joined` para la interfaz web: `JoinedChannelMessage` sin
 /// `voice_bind_key`, que nunca sale del backend (S7).
@@ -26,7 +26,8 @@ impl From<&JoinedChannelMessage> for VoiceJoinedEvent {
 }
 
 /// Tauri event emitted on the frontend once `ServerMessage::JoinedChannel`
-/// is dispatched (design.md D9). Its payload is a `VoiceJoinedEvent`: never
+/// resolves the pending join for its channel (design.md D9); a late or
+/// unrelated reply emits nothing. Its payload is a `VoiceJoinedEvent`: never
 /// the bind key.
 const EVENT_VOICE_JOINED: &str = "voice://joined";
 
@@ -317,7 +318,8 @@ pub async fn get_connection_status(
 /// Resultado de despachar un mensaje del nodo.
 #[derive(Debug, Default)]
 pub(crate) struct Dispatched {
-    /// `Some` si llegó un `JoinedChannel` (para emitir `voice://joined`).
+    /// `Some` solo si un `JoinedChannel` resolvió el join pendiente (para emitir
+    /// `voice://joined`).
     pub joined: Option<JoinedChannelMessage>,
     /// Mensajes que hay que enviar al nodo como respuesta (intercambio de claves).
     pub outgoing: Vec<ClientMessage>,
@@ -343,7 +345,8 @@ pub(crate) async fn send_all(
 
 /// Task 3.5 [Req: JoinedChannel Dispatch In The Existing Recv Loop], extendido con
 /// el intercambio de claves E2E:
-/// - `JoinedChannel`: resuelve el join pendiente (si hay) y se devuelve en `joined`.
+/// - `JoinedChannel`: si es del canal del join pendiente, lo resuelve y se devuelve
+///   en `joined`. Sin join pendiente, o de otro canal, se ignora (`joined: None`).
 /// - `KeyExchangeRelay`: se procesa con el estado E2E del canal activo y las
 ///   respuestas (Answer / SenderKey) se devuelven en `outgoing`.
 /// - `UserLeft`: se rota la clave propia y se reparte a los que quedan.
@@ -353,24 +356,36 @@ pub(crate) async fn send_all(
 /// `outgoing`, así esta función se prueba sin red.
 pub(crate) async fn dispatch_server_message(
     msg: ServerMessage,
-    pending_join: &Mutex<Option<oneshot::Sender<JoinedChannelMessage>>>,
+    pending_join: &Mutex<Option<PendingJoin>>,
     e2e: &std::sync::Mutex<Option<E2eChannel>>,
     my_identity_token: &str,
 ) -> Dispatched {
     match msg {
         ServerMessage::JoinedChannel(joined) => {
-            match pending_join.lock().await.take() {
-                Some(sender) => {
-                    let _ = sender.send(joined.clone());
+            // Solo cuenta la respuesta que espera el join en curso, y solo para SU canal:
+            // una tardía (tras un timeout, un join fallido o una salida) no se informa,
+            // y la de otro canal no resuelve el join pendiente.
+            let mut pending = pending_join.lock().await;
+            match pending.take() {
+                Some(waiting) if waiting.channel_id == joined.channel_id => {
+                    if waiting.reply.send(joined.clone()).is_ok() {
+                        return Dispatched { joined: Some(joined), outgoing: Vec::new() };
+                    }
+                    tracing::warn!(channel_id = %joined.channel_id, "JoinedChannel llegó después de que el join se rindió");
                 }
-                None => {
+                Some(waiting) => {
                     tracing::warn!(
                         channel_id = %joined.channel_id,
-                        "JoinedChannel recibido sin un join pendiente esperando"
+                        pending = %waiting.channel_id,
+                        "JoinedChannel de otro canal: se ignora y el join pendiente sigue esperando"
                     );
+                    *pending = Some(waiting);
+                }
+                None => {
+                    tracing::warn!(channel_id = %joined.channel_id, "JoinedChannel recibido sin un join pendiente esperando");
                 }
             }
-            Dispatched { joined: Some(joined), outgoing: Vec::new() }
+            Dispatched::default()
         }
         ServerMessage::KeyExchangeRelay(kex) => {
             let mut guard = e2e.lock().unwrap();
@@ -408,6 +423,7 @@ pub(crate) async fn dispatch_server_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
     use entropy_protocol::messages::WelcomeMessage;
     use entropy_protocol::types::{ChannelId, ChannelType, NodeId, SessionId};
     use std::time::Duration;
@@ -430,9 +446,8 @@ mod tests {
     #[tokio::test]
     async fn joined_channel_resolves_the_pending_sender() {
         let (tx, rx) = oneshot::channel();
-        let pending: Mutex<Option<oneshot::Sender<JoinedChannelMessage>>> = Mutex::new(Some(tx));
-
         let channel_id = ChannelId::new();
+        let pending = Mutex::new(Some(PendingJoin { channel_id, reply: tx }));
         let no_e2e = std::sync::Mutex::new(None);
         let result = dispatch_server_message(
             ServerMessage::JoinedChannel(sample_joined(channel_id)),
@@ -458,24 +473,62 @@ mod tests {
         );
     }
 
-    /// Triangulation: no pending sender waiting must not panic and must
-    /// still surface the message (so the caller can still emit the event).
+    /// T9/A1: a `JoinedChannel` nobody is waiting for (after a timeout, a
+    /// failed join or a leave) is not reported, so `voice://joined` is not
+    /// emitted. It must not panic either.
     #[tokio::test]
-    async fn joined_channel_with_no_pending_sender_does_not_panic() {
-        let pending: Mutex<Option<oneshot::Sender<JoinedChannelMessage>>> = Mutex::new(None);
-        let channel_id = ChannelId::new();
-
+    async fn a_joined_channel_with_no_pending_join_is_not_reported() {
+        let pending: Mutex<Option<PendingJoin>> = Mutex::new(None);
         let no_e2e = std::sync::Mutex::new(None);
-        let result = dispatch_server_message(
-            ServerMessage::JoinedChannel(sample_joined(channel_id)),
+        let dispatched = dispatch_server_message(
+            ServerMessage::JoinedChannel(sample_joined(ChannelId::new())),
             &pending,
             &no_e2e,
             "",
         )
-        .await
-        .joined;
+        .await;
 
-        assert_eq!(result.map(|m| m.channel_id), Some(channel_id));
+        assert!(dispatched.joined.is_none(), "a late JoinedChannel must not emit voice://joined");
+        assert!(dispatched.outgoing.is_empty());
+        assert!(pending.lock().await.is_none());
+    }
+
+    /// T9/A1: a late reply for channel X does not resolve the join pending for Y.
+    #[tokio::test]
+    async fn a_joined_channel_for_another_channel_does_not_resolve_the_pending_join() {
+        let (tx, mut rx) = oneshot::channel();
+        let (x, y) = (ChannelId::new(), ChannelId::new());
+        let pending = Mutex::new(Some(PendingJoin { channel_id: y, reply: tx }));
+        let no_e2e = std::sync::Mutex::new(None);
+
+        let dispatched =
+            dispatch_server_message(ServerMessage::JoinedChannel(sample_joined(x)), &pending, &no_e2e, "").await;
+
+        assert!(dispatched.joined.is_none(), "the reply for X must not be reported");
+        assert!(rx.try_recv().is_err(), "Y's join must not receive X's reply");
+        assert_eq!(pending.lock().await.as_ref().map(|p| p.channel_id), Some(y), "Y's join keeps waiting");
+
+        let dispatched =
+            dispatch_server_message(ServerMessage::JoinedChannel(sample_joined(y)), &pending, &no_e2e, "").await;
+        assert_eq!(dispatched.joined.map(|j| j.channel_id), Some(y));
+        assert_eq!(rx.try_recv().map(|j| j.channel_id).ok(), Some(y), "Y's own reply resolves it");
+    }
+
+    /// T9/A1: a join that already gave up (its receiver is gone) is not reported.
+    #[tokio::test]
+    async fn a_joined_channel_for_a_join_that_gave_up_is_not_reported() {
+        let (tx, rx) = oneshot::channel();
+        let channel_id = ChannelId::new();
+        let pending = Mutex::new(Some(PendingJoin { channel_id, reply: tx }));
+        drop(rx);
+        let no_e2e = std::sync::Mutex::new(None);
+
+        let dispatched =
+            dispatch_server_message(ServerMessage::JoinedChannel(sample_joined(channel_id)), &pending, &no_e2e, "")
+                .await;
+
+        assert!(dispatched.joined.is_none());
+        assert!(pending.lock().await.is_none());
     }
 
     /// Other variants keep the pre-existing `debug!`-only behavior: no
@@ -483,7 +536,7 @@ mod tests {
     #[tokio::test]
     async fn non_joined_channel_variant_is_a_no_op() {
         let (tx, rx) = oneshot::channel::<JoinedChannelMessage>();
-        let pending: Mutex<Option<oneshot::Sender<JoinedChannelMessage>>> = Mutex::new(Some(tx));
+        let pending = Mutex::new(Some(PendingJoin { channel_id: ChannelId::new(), reply: tx }));
 
         let no_e2e = std::sync::Mutex::new(None);
         let result = dispatch_server_message(
@@ -587,7 +640,8 @@ mod tests {
         // Installed after connecting: connect clears any previous join state.
         // The node sends JoinedChannel 150 ms after Welcome.
         let (join_tx, join_rx) = oneshot::channel();
-        *app.state::<AppState>().pending_join.lock().await = Some(join_tx);
+        *app.state::<AppState>().pending_join.lock().await =
+            Some(PendingJoin { channel_id: expected_channel_id, reply: join_tx });
 
         let received = tokio::time::timeout(Duration::from_secs(5), join_rx)
             .await

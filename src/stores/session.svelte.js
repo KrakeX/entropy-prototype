@@ -1,4 +1,6 @@
 import { invoke, isTauri } from "../utils/tauri.js";
+import { resetVoiceState } from "./voiceJoin.svelte.js";
+import { refresh as refreshConnection } from "./connection.svelte.js";
 
 /**
  * Sesión del usuario contra el BFF.
@@ -32,10 +34,18 @@ async function run(fn) {
   }
 }
 
-/** Inicia sesión. Devuelve true si quedó autenticado. */
+/**
+ * Inicia sesión. Devuelve true si quedó autenticado. Un login exitoso cierra en
+ * el backend la conexión y la voz de la sesión anterior, así que la UI también
+ * las reinicia; uno fallido no toca nada.
+ */
 export async function login(bffUrl, username, password) {
   const user = await run(() => invoke("login", { bffUrl, username, password }, null));
-  if (user) session.user = user;
+  if (user) {
+    session.user = user;
+    resetVoiceState();
+    void refreshConnection();
+  }
   return Boolean(user);
 }
 

@@ -59,7 +59,7 @@ pub struct AppState {
     /// Canal one-shot pendiente de resolución para el join en curso
     /// (correlaciona `ServerMessage::JoinedChannel` con el `join_voice_channel`
     /// que lo espera, sin un segundo lector QUIC — design.md D9).
-    pub pending_join: Arc<Mutex<Option<tokio::sync::oneshot::Sender<entropy_protocol::messages::JoinedChannelMessage>>>>,
+    pub pending_join: Arc<Mutex<Option<PendingJoin>>>,
     /// Serializa join, leave, connect, disconnect y logout: cada uno lo toma al
     /// empezar y lo suelta al terminar, así nunca se intercalan. Orden de locks:
     /// siempre este primero; los demás campos se toman de a uno y por poco tiempo.
@@ -67,9 +67,18 @@ pub struct AppState {
     /// Solo en tests: cómo arranca `join_voice_channel` la sesión de voz.
     #[cfg(test)]
     pub test_audio: std::sync::Mutex<TestAudio>,
+    /// Solo en tests: micrófono y parlantes de la última sesión `TestAudio::Rings`.
+    #[cfg(test)]
+    pub test_rings: std::sync::Mutex<Option<crate::voice::session::TestRings>>,
     /// Solo en tests: secuencia de pasos del ciclo de vida, para verificar el orden.
     #[cfg(test)]
     pub trace_log: std::sync::Mutex<Vec<String>>,
+}
+
+/// Join en curso: el canal pedido y a quién entregarle su `JoinedChannel`.
+pub struct PendingJoin {
+    pub channel_id: entropy_protocol::types::ChannelId,
+    pub reply: tokio::sync::oneshot::Sender<entropy_protocol::messages::JoinedChannelMessage>,
 }
 
 /// Solo en tests: sesión de voz real (cpal), sin hardware de audio, o un fallo.
@@ -78,6 +87,8 @@ pub struct AppState {
 pub enum TestAudio {
     Real,
     WithoutAudio,
+    /// Audio completo (Opus y E2E) con anillos de prueba en lugar de cpal.
+    Rings,
     Fail,
 }
 
@@ -100,6 +111,8 @@ impl AppState {
             lifecycle: Arc::new(Mutex::new(())),
             #[cfg(test)]
             test_audio: std::sync::Mutex::new(TestAudio::Real),
+            #[cfg(test)]
+            test_rings: std::sync::Mutex::new(None),
             #[cfg(test)]
             trace_log: std::sync::Mutex::new(Vec::new()),
         }

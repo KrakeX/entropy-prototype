@@ -91,6 +91,8 @@ pub async fn join_voice_channel(
         tracing::warn!(error = %e, "error al salir del canal anterior");
     }
 
+    // Cada unión es un `E2eChannel` nuevo (S8): su nonce entra en las claves de
+    // par, así que nada grabado de una unión anterior se abre en esta.
     *state.e2e.lock().unwrap() = Some(E2eChannel::new(
         auth.identity.clone(),
         auth.user_id,
@@ -123,7 +125,7 @@ async fn join_inner(
     // recv loop could in principle dispatch the reply before this async fn
     // resumes from the QUIC write, so the waiter must already be in place.
     let (join_tx, join_rx) = tokio::sync::oneshot::channel::<JoinedChannelMessage>();
-    *state.pending_join.lock().await = Some(join_tx);
+    *state.pending_join.lock().await = Some(crate::state::PendingJoin { channel_id: cid, reply: join_tx });
 
     let join_msg = ClientMessage::JoinChannel(JoinChannelMessage {
         channel_id: cid,
@@ -179,8 +181,16 @@ async fn join_inner(
 
     // Intercambio de claves: ofertas a quienes ya estaban en el canal. Sus
     // respuestas (Answer + SenderKey) las procesa el despachador de connection.rs.
+    // Las arma el `E2eChannel` instalado para ESTA unión (su nonce va en el payload).
     let peers: Vec<_> = joined.existing_participants.iter().map(|p| p.user_id).collect();
-    let offers = offers_for(cid, my_identity_token, &peers);
+    let offers = state
+        .e2e
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|e2e| e2e.channel_id() == cid)
+        .map(|e2e| offers_for(e2e, my_identity_token, &peers))
+        .ok_or_else(|| "el estado de cifrado del canal ya no está".to_string())?;
     send_all(&state.quic_send, &offers)
         .await
         .map_err(|e| format!("error enviando ofertas de cifrado: {e}"))?;
@@ -296,6 +306,21 @@ async fn start_voice_session(
         match mode {
             crate::state::TestAudio::WithoutAudio => {
                 return VoiceSession::start_without_audio(node_ip, port_udp, cid, self_id, bind_key).await;
+            }
+            crate::state::TestAudio::Rings => {
+                let (session, rings) = VoiceSession::start_with_test_rings(
+                    node_ip,
+                    port_udp,
+                    cid,
+                    self_id,
+                    bind_key,
+                    state.e2e.clone(),
+                    state.mic_muted.clone(),
+                    state.audio_muted.clone(),
+                )
+                .await?;
+                *state.test_rings.lock().unwrap() = Some(rings);
+                return Ok(session);
             }
             crate::state::TestAudio::Fail => anyhow::bail!("audio de prueba no disponible"),
             crate::state::TestAudio::Real => {}
@@ -803,6 +828,118 @@ mod tests {
         assert_no_voice_state(&app.state::<AppState>()).await;
     }
 
+    /// `voice://joined` payloads (their channel ids) the web UI receives.
+    fn joined_events(app: &tauri::App<tauri::test::MockRuntime>) -> Arc<std::sync::Mutex<Vec<ChannelId>>> {
+        use tauri::Listener;
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        app.listen("voice://joined", move |event| {
+            let payload: crate::commands::connection::VoiceJoinedEvent = serde_json::from_str(event.payload()).unwrap();
+            sink.lock().unwrap().push(payload.channel_id);
+        });
+        events
+    }
+
+    /// T9/A1: a join that timed out tells the node it left (so the node does
+    /// not keep us in a channel we gave up on). The node's late reply then
+    /// emits nothing and leaves no voice state, and a late reply for that
+    /// channel does not resolve the next join for another one.
+    #[tokio::test]
+    async fn a_late_joined_channel_is_ignored_and_does_not_resolve_the_next_join() {
+        use entropy_protocol::voice_bind::BindServer;
+        let app = make_test_app_without_audio();
+        let events = joined_events(&app);
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        let state = app.state::<AppState>();
+        let (x, y) = (ChannelId::new(), ChannelId::new());
+
+        let (result, ()) = tokio::join!(join_voice_channel(app.state::<AppState>(), x.to_string()), async {
+            match side.next(5).await {
+                ClientMessage::JoinChannel(m) => assert_eq!(m.channel_id, x),
+                other => panic!("expected JoinChannel(X), got {other:?}"),
+            }
+            // No reply: the join times out and tells the node it left X.
+            match side.next(8).await {
+                ClientMessage::LeaveChannel(m) => assert_eq!(m.channel_id, x, "the node must be told we left X"),
+                other => panic!("expected LeaveChannel(X), got {other:?}"),
+            }
+        });
+        assert!(result.expect_err("the join must time out").contains("tiempo"));
+
+        side.reply_joined(x).await; // the node's late reply
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(events.lock().unwrap().is_empty(), "a late JoinedChannel must not emit voice://joined");
+        assert_no_voice_state(&state).await;
+
+        let (stale_key, key) = (VoiceBindKey::generate(), VoiceBindKey::generate());
+        let (result, ()) = tokio::join!(join_voice_channel(app.state::<AppState>(), y.to_string()), async {
+            match side.next(5).await {
+                ClientMessage::JoinChannel(m) => assert_eq!(m.channel_id, y),
+                other => panic!("expected JoinChannel(Y), got {other:?}"),
+            }
+            side.reply_joined_with_key(x, stale_key.clone()).await; // another late reply for X
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            side.reply_joined_with_key(y, key.clone()).await;
+        });
+        assert_eq!(result.expect("join Y").id, y.to_string());
+        assert_eq!(state.voice_session.lock().await.as_ref().map(|s| s.channel_id), Some(y));
+        let (user, tag, from) = next_bind_request(&udp, y).await;
+        let now = std::time::Instant::now();
+        assert!(BindServer::new(key, y, user).on_request(&tag, from, now).is_some(), "binds with Y's key");
+        assert!(BindServer::new(stale_key, y, user).on_request(&tag, from, now).is_none(), "never with X's late key");
+        assert!(crate::test_support::eventually(|| events.lock().unwrap().len() == 1).await);
+        assert_eq!(*events.lock().unwrap(), vec![y], "only Y's own reply reaches the UI");
+    }
+
+    /// T8/S8: every join is a new `E2eChannel`. The Offers of two consecutive
+    /// joins of the same channel carry different nonces, each the nonce of the
+    /// instance installed in `state.e2e` for that join.
+    #[tokio::test]
+    async fn offers_of_consecutive_joins_carry_different_nonces_from_the_installed_channel() {
+        use entropy_protocol::e2e::{JoinNonce, KeyExchangePayload};
+        fn nonce_in(payload: &str) -> JoinNonce {
+            match KeyExchangePayload::decode(payload).unwrap() {
+                KeyExchangePayload::Identity { nonce, .. } => nonce,
+                other => panic!("expected Identity, got {other:?}"),
+            }
+        }
+        let app = make_test_app_without_audio();
+        let state = app.state::<AppState>();
+        let mine = state.auth.read().await.clone().unwrap();
+        let peer = crate::test_support::fake_auth_session();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        let channel = ChannelId::new();
+
+        let mut nonces = Vec::new();
+        for round in 0..2 {
+            let (joined, offer) = tokio::join!(join_voice_channel(app.state::<AppState>(), channel.to_string()), async {
+                if round == 1 {
+                    assert!(matches!(side.next(5).await, ClientMessage::LeaveChannel(_)));
+                }
+                assert!(matches!(side.next(5).await, ClientMessage::JoinChannel(_)));
+                let reply = ServerMessage::JoinedChannel(JoinedChannelMessage {
+                    channel_id: channel,
+                    channel_type: ChannelType::Voice,
+                    existing_participants: vec![UserInfo { user_id: peer.user_id, username: "peer".into() }],
+                    voice_bind_key: VoiceBindKey::generate(),
+                });
+                crate::test_support::send_framed(&mut side.send, &reply).await;
+                side.next(5).await
+            });
+            joined.expect("join");
+            let ClientMessage::KeyExchange(offer) = offer else { panic!("expected the Offer, got {offer:?}") };
+            assert_eq!(offer.exchange_type, entropy_protocol::messages::KeyExchangeType::Offer);
+            let installed = state.e2e.lock().unwrap().as_ref().map(|c| nonce_in(&c.identity_payload(&mine.identity_token)));
+            assert_eq!(Some(nonce_in(&offer.payload)), installed, "built from the instance installed for this join");
+            nonces.push(nonce_in(&offer.payload));
+        }
+        assert_ne!(nonces[0], nonces[1], "each join has its own nonce");
+    }
+
     /// Next bind request for `channel` that reaches the fake node's UDP socket.
     async fn next_bind_request(udp: &tokio::net::UdpSocket, channel: ChannelId) -> (UserId, [u8; 32], std::net::SocketAddr) {
         use entropy_protocol::voice_bind::BindDatagram;
@@ -860,16 +997,14 @@ mod tests {
         assert!(BindServer::new(first_key, b, user).on_request(&tag, from, now).is_none(), "never with the old key");
     }
 
-    /// Integration check against a real `entropy-node` (not run by default).
+    /// Integration checks against a real `entropy-node` (not run by default).
     /// Start a node on loopback whose `auth.bff_public_key` is the test BFF
     /// key (`test_support::fake_auth_session`) and whose `owner_user_id` is
     /// `ENTROPY_IT_OWNER`, then run with `--ignored` and
     /// `ENTROPY_IT_QUIC`, `ENTROPY_IT_UDP`, `ENTROPY_IT_OWNER` set. The owner
-    /// creates a voice channel; two clients join it, and both voice sessions
-    /// must complete the UDP bind with the node.
-    #[tokio::test]
-    #[ignore = "needs a running entropy-node (see the doc comment)"]
-    async fn real_node_binds_the_udp_address_of_both_participants() {
+    /// creates a voice channel over its own connection; returns the node's
+    /// QUIC and UDP ports and the channel.
+    async fn real_node_channel() -> (u16, u16, ChannelId) {
         use entropy_protocol::messages::CreateChannelMessage;
         fn env<T: std::str::FromStr>(name: &str) -> T {
             let bff_key = entropy_protocol::auth::encode_verifying_key(&crate::test_support::fake_auth_session().bff_key);
@@ -881,8 +1016,10 @@ mod tests {
         }
         let (quic, udp): (u16, u16) = (env("ENTROPY_IT_QUIC"), env("ENTROPY_IT_UDP"));
         let owner = crate::test_support::auth_session_for(env("ENTROPY_IT_OWNER"));
+        // One owner connection at a time: the node closes a user's previous one.
+        static OWNER_CONNECTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _one_at_a_time = OWNER_CONNECTION.lock().await;
 
-        // The owner creates the channel over its own signaling connection.
         let conn = quic_client::connect("127.0.0.1", quic, None).await.expect("QUIC to the node");
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let hello = ClientMessage::Hello(entropy_protocol::messages::HelloMessage {
@@ -900,7 +1037,30 @@ mod tests {
             other => panic!("expected ChannelCreated, got {other:?}"),
         };
         conn.close(0u32.into(), b"done");
+        (quic, udp, channel)
+    }
 
+    /// Polls `cond` (async) for up to five seconds.
+    async fn within_5s<F: std::future::Future<Output = bool>>(mut cond: impl FnMut() -> F) -> bool {
+        for _ in 0..100 {
+            if cond().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    async fn is_bound(app: &tauri::App<tauri::test::MockRuntime>) -> bool {
+        app.state::<AppState>().voice_session.lock().await.as_ref().is_some_and(|s| s.is_bound())
+    }
+
+    /// See `real_node_channel`. Two clients join; both voice sessions must
+    /// complete the UDP bind with the node.
+    #[tokio::test]
+    #[ignore = "needs a running entropy-node (see real_node_channel)"]
+    async fn real_node_binds_the_udp_address_of_both_participants() {
+        let (quic, udp, channel) = real_node_channel().await;
         let apps = [crate::test_support::make_test_app_without_audio(), crate::test_support::make_test_app_without_audio()];
         for app in &apps {
             connect_to_node(app.state::<AppState>(), app.handle().clone(), "127.0.0.1".into(), udp, quic, None)
@@ -909,16 +1069,114 @@ mod tests {
             join_voice_channel(app.state::<AppState>(), channel.to_string()).await.expect("join the real node's channel");
         }
         for (i, app) in apps.iter().enumerate() {
-            let mut bound = false;
-            for _ in 0..100 {
-                bound = app.state::<AppState>().voice_session.lock().await.as_ref().is_some_and(|s| s.is_bound());
-                if bound {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            assert!(bound, "client {i} must complete the UDP bind with the real node");
+            assert!(within_5s(|| is_bound(app)).await, "client {i} must complete the UDP bind with the real node");
         }
+    }
+
+    /// See `real_node_channel`. T8/S8 end to end through the real node: two
+    /// clients with the whole voice pipeline (Opus, E2E, bind; test rings
+    /// instead of audio hardware) hear each other; one leaves and joins again
+    /// and they hear each other again; a packet sealed before the rejoin is
+    /// refused, both directly and when it arrives through the node.
+    #[tokio::test]
+    #[ignore = "needs a running entropy-node (see real_node_channel)"]
+    async fn real_node_voice_flows_again_after_a_rejoin_and_refuses_a_packet_from_before() {
+        use crate::voice::session::TestRings;
+        use crate::voice::udp_client::{open_packet, seal_frame, Incoming};
+        use ringbuf::traits::{Consumer, Observer, Producer};
+
+        const FRAME: usize = crate::voice::codec::FRAME_SAMPLES;
+        let tone: Vec<f32> = (0..FRAME).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+
+        /// Samples `listener` plays while `speaker` talks for about a second.
+        async fn heard(speaker: &mut TestRings, listener: &mut TestRings, tone: &[f32]) -> usize {
+            let mut sink = vec![0.0f32; 10 * FRAME];
+            listener.speakers.pop_slice(&mut sink);
+            let mut total = 0;
+            for _ in 0..50 {
+                if speaker.microphone.vacant_len() >= FRAME {
+                    speaker.microphone.push_slice(tone);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                total += listener.speakers.pop_slice(&mut sink);
+            }
+            total
+        }
+        async fn ready(app: &tauri::App<tauri::test::MockRuntime>, peer: UserId) -> bool {
+            let keyed = app.state::<AppState>().e2e.lock().unwrap().as_ref().is_some_and(|c| c.has_sender_key_from(peer));
+            keyed && is_bound(app).await
+        }
+        fn rings(app: &tauri::App<tauri::test::MockRuntime>) -> TestRings {
+            app.state::<AppState>().test_rings.lock().unwrap().take().expect("rings of the new session")
+        }
+        fn id(app: &tauri::App<tauri::test::MockRuntime>) -> UserId {
+            app.state::<AppState>().auth.try_read().unwrap().as_ref().unwrap().user_id
+        }
+
+        let (quic, udp, channel) = real_node_channel().await;
+        let (a, b) = (crate::test_support::make_test_app(), crate::test_support::make_test_app());
+        for app in [&a, &b] {
+            *app.state::<AppState>().test_audio.lock().unwrap() = crate::state::TestAudio::Rings;
+            connect_to_node(app.state::<AppState>(), app.handle().clone(), "127.0.0.1".into(), udp, quic, None)
+                .await
+                .expect("connect to the real node");
+        }
+        let (a_id, b_id) = (id(&a), id(&b));
+        join_voice_channel(a.state::<AppState>(), channel.to_string()).await.expect("A joins");
+        let mut a_rings = rings(&a);
+        join_voice_channel(b.state::<AppState>(), channel.to_string()).await.expect("B joins");
+        let mut b_rings = rings(&b);
+        assert!(within_5s(|| ready(&a, b_id)).await, "A is bound and has B's key");
+        assert!(within_5s(|| ready(&b, a_id)).await, "B is bound and has A's key");
+        assert!(heard(&mut a_rings, &mut b_rings, &tone).await > 0, "B hears A");
+        assert!(heard(&mut b_rings, &mut a_rings, &tone).await > 0, "A hears B");
+
+        // Two packets sealed with A's key of this join; B opens the first, so
+        // the key is valid, and the second is kept as a recording.
+        let mut encoder = crate::voice::codec::VoiceEncoder::new(200).unwrap();
+        let opus = encoder.encode(&tone.clone().try_into().unwrap()).unwrap().to_vec();
+        let (first, recorded) = {
+            let a_state = a.state::<AppState>();
+            (
+                seal_frame(&a_state.e2e, channel, a_id, 3_000_000_000, &opus).unwrap(),
+                seal_frame(&a_state.e2e, channel, a_id, 3_000_000_001, &opus).unwrap(),
+            )
+        };
+        assert_eq!(open_packet(&b.state::<AppState>().e2e, &first, b_id), Incoming::Frame { sender: a_id, opus: opus.clone() });
+
+        // A leaves and joins the same channel again.
+        leave_voice_channel(a.state::<AppState>()).await.expect("A leaves");
+        join_voice_channel(a.state::<AppState>(), channel.to_string()).await.expect("A joins again");
+        let mut a_rings = rings(&a);
+        assert!(within_5s(|| ready(&a, b_id)).await, "A is bound again and has B's new key");
+        assert!(within_5s(|| ready(&b, a_id)).await, "B has A's new key");
+        assert!(heard(&mut a_rings, &mut b_rings, &tone).await > 0, "B hears A again");
+        assert!(heard(&mut b_rings, &mut a_rings, &tone).await > 0, "A hears B again");
+
+        // The recording does not open at B...
+        assert_eq!(open_packet(&b.state::<AppState>().e2e, &recorded, b_id), Incoming::Dropped("no se pudo descifrar"));
+        // ...nor when it arrives through the node from A's bound address. A
+        // fresh packet of A's new join, sent the same way, is played: the
+        // node does forward that route.
+        a.state::<AppState>().mic_muted.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut sink = vec![0.0f32; 10 * FRAME];
+        b_rings.speakers.pop_slice(&mut sink);
+        let fresh = seal_frame(&a.state::<AppState>().e2e, channel, a_id, 3_000_000_000, &opus).unwrap();
+        let send_from_a = |datagram: Vec<u8>| {
+            let a = &a;
+            async move {
+                a.state::<AppState>().voice_session.lock().await.as_ref().unwrap().send_raw(&datagram).await.unwrap();
+            }
+        };
+        send_from_a(fresh).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(b_rings.speakers.pop_slice(&mut sink) > 0, "a fresh packet through the node is played");
+        for _ in 0..3 {
+            send_from_a(recorded.clone()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(b_rings.speakers.pop_slice(&mut sink), 0, "the packet from before the rejoin is refused");
     }
 
     /// S5: a channel peer only ever receives the identity token, both when we
@@ -933,7 +1191,7 @@ mod tests {
             let ClientMessage::KeyExchange(kex) = msg else { panic!("expected KeyExchange, got {msg:?}") };
             assert_eq!(kex.exchange_type, expected);
             match KeyExchangePayload::decode(&kex.payload).unwrap() {
-                KeyExchangePayload::Identity { token } => token,
+                KeyExchangePayload::Identity { token, .. } => token,
                 other => panic!("expected Identity, got {other:?}"),
             }
         }
@@ -965,7 +1223,8 @@ mod tests {
             sender_user_id: Some(peer.user_id),
             channel_id: channel,
             exchange_type: KeyExchangeType::Offer,
-            payload: KeyExchangePayload::Identity { token: peer.identity_token.clone() }.encode(),
+            payload: E2eChannel::new(peer.identity.clone(), peer.user_id, channel, peer.bff_key)
+                .identity_payload(&peer.identity_token),
         });
         send_framed(&mut side.send, &offer).await;
         let answer: ClientMessage = tokio::time::timeout(Duration::from_secs(5), recv_framed(&mut side.recv))

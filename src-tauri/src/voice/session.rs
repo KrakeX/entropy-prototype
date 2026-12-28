@@ -210,6 +210,49 @@ impl VoiceSession {
         self_id: UserId,
         bind_key: VoiceBindKey,
     ) -> anyhow::Result<Self> {
+        Self::start_test(node_ip, port_udp, channel_id, self_id, bind_key, None, None).await
+    }
+
+    /// Test-only session with the whole voice pipeline (Opus, E2E, bind) but,
+    /// instead of cpal, rings the test fills (microphone) and drains (speakers).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_test_rings(
+        node_ip: &str,
+        port_udp: u16,
+        channel_id: ChannelId,
+        self_id: UserId,
+        bind_key: VoiceBindKey,
+        e2e: Arc<std::sync::Mutex<Option<entropy_protocol::e2e::E2eChannel>>>,
+        mic_muted: Arc<AtomicBool>,
+        deafened: Arc<AtomicBool>,
+    ) -> anyhow::Result<(Self, TestRings)> {
+        let (microphone, capture) = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES).split();
+        let (playback, speakers) = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES).split();
+        let encoder = codec::VoiceEncoder::new(codec::MAX_ENCODED_BYTES - entropy_protocol::e2e::VOICE_E2E_OVERHEAD)?;
+        let session = Self::start_test(
+            node_ip,
+            port_udp,
+            channel_id,
+            self_id,
+            bind_key,
+            Some(udp_client::SendAudio { capture, encoder, e2e: Arc::clone(&e2e), mic_muted }),
+            Some(udp_client::RecvAudio { playback, e2e, deafened }),
+        )
+        .await?;
+        Ok((session, TestRings { microphone, speakers }))
+    }
+
+    #[cfg(test)]
+    async fn start_test(
+        node_ip: &str,
+        port_udp: u16,
+        channel_id: ChannelId,
+        self_id: UserId,
+        bind_key: VoiceBindKey,
+        send_audio: Option<udp_client::SendAudio>,
+        recv_audio: Option<udp_client::RecvAudio>,
+    ) -> anyhow::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect((node_ip, port_udp)).await?;
         let socket = Arc::new(socket);
@@ -225,7 +268,7 @@ impl VoiceSession {
             Arc::clone(&bound),
             udp_client::BindTiming::default(),
             send_shutdown_rx,
-            None,
+            send_audio,
         ));
         let recv_task = tokio::spawn(udp_client::run_recv_task(
             Arc::clone(&socket),
@@ -233,7 +276,7 @@ impl VoiceSession {
             bind,
             Arc::clone(&bound),
             recv_shutdown_rx,
-            None,
+            recv_audio,
         ));
         Ok(Self {
             channel_id,
@@ -249,6 +292,12 @@ impl VoiceSession {
             send_shutdown_tx,
             recv_shutdown_tx,
         })
+    }
+
+    /// Test-only: sends a raw datagram from this session's bound socket.
+    #[cfg(test)]
+    pub async fn send_raw(&self, datagram: &[u8]) -> std::io::Result<usize> {
+        self.socket.send(datagram).await
     }
 
     /// Test-only: whether the node acknowledged the UDP bind.
@@ -325,6 +374,15 @@ impl Drop for VoiceSession {
             task.abort();
         }
     }
+}
+
+/// Test-only microphone and speakers of `VoiceSession::start_with_test_rings`.
+#[cfg(test)]
+pub struct TestRings {
+    /// The test pushes PCM here as if it were the microphone.
+    pub microphone: ringbuf::HeapProd<f32>,
+    /// What the speakers would play.
+    pub speakers: ringbuf::HeapCons<f32>,
 }
 
 /// Test-only view of a session's teardown signals.

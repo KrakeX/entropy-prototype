@@ -3,18 +3,16 @@
   import { textChannels, voiceChannels } from "../../data/mock.js";
   import {
     voiceJoin,
-    listenForVoiceJoinedEvent,
+    listenForVoiceClosed,
     leaveVoiceChannel,
     toggleMute,
     toggleDeafen,
   } from "../../stores/voiceJoin.svelte.js";
   import VoiceChannel from "./VoiceChannel.svelte";
 
-  // design.md D9: reflects a join confirmed by the node (`voice://joined`,
-  // emitted from connection.rs's existing recv loop) even when this tab did
-  // not originate the invocation. No-op outside Tauri or if already
-  // subscribed (see voiceJoin.svelte.js).
-  listenForVoiceJoinedEvent();
+  // Resets the voice state when the node closes the connection. No-op outside
+  // Tauri or if already subscribed (see voiceJoin.svelte.js).
+  listenForVoiceClosed();
 </script>
 
 <aside class="sidebar" class:sidebar-competition={app.competitionMode}>

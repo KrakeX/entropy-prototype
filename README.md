@@ -23,7 +23,7 @@ Cliente de escritorio para una plataforma de comunicación en tiempo real para e
 - **Backend:** Rust (tokio, async)
 - **Audio:** cpal (captura/playback cross-platform) + Opus (codec)
 - **Red:** UDP (voz) + QUIC via quinn (señalización/texto). Antes de enviar voz, el cliente enlaza su dirección UDP con el nodo mediante un reto-respuesta con la clave de cada unión al canal (`entropy_protocol::voice_bind`) y lo repite cada 5 s, lo que también mantiene abierto el NAT
-- **Anti-repetición:** cada paquete de voz se acepta una sola vez (ventana deslizante de `E2eChannel::open`)
+- **Anti-repetición:** cada paquete de voz se acepta una sola vez (ventana deslizante de `E2eChannel::open`). Cada unión a un canal es un `E2eChannel` nuevo con su propio nonce, que viaja en el `Offer`/`Answer`: las claves y paquetes de una unión anterior no se abren en la siguiente
 - **Cifrado:** X25519 ECDH (key exchange) + AES-256-GCM (voz y mensajes)
 
 ---

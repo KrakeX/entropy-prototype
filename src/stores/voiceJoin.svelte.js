@@ -21,8 +21,6 @@ export const voiceJoin = $state({
 
 let unlistenClosed = null;
 
-let unlistenJoined = null;
-
 /**
  * Dispara `join_voice_channel` con el nombre mostrado/tecleado del canal.
  * La conversión String→ChannelId (UUID literal o derivación por nombre)
@@ -55,26 +53,18 @@ export async function joinVoiceChannelByName(name) {
 }
 
 /**
- * Suscribe (una sola vez) el evento `voice://joined`, emitido por
- * `connection.rs` tras correlacionar la respuesta `JoinedChannel` del nodo
- * (design.md D9) — refleja un join confirmado incluso si no lo originó
- * esta invocación local. El payload es `VoiceJoinedEvent`
- * (`channel_id`, `channel_type`, `existing_participants`): el backend nunca
- * envía la clave de enlace UDP (`voice_bind_key`) a la interfaz web.
+ * Suscribe (una sola vez) `connection://closed`: si el nodo cierra la conexión,
+ * el backend ya limpió la voz y la UI vuelve a "sin canal".
+ *
+ * No escucha `voice://joined`: el backend solo lo emite cuando el join en curso
+ * recibe su respuesta, que es exactamente lo que devuelve `join_voice_channel`
+ * (la única fuente de "joined"). Escucharlo podía marcar como unido un estado
+ * del que el usuario ya había salido.
  */
-export async function listenForVoiceJoinedEvent() {
-  if (!isTauri()) return;
+export async function listenForVoiceClosed() {
+  if (!isTauri() || unlistenClosed) return;
   const { listen } = await import("@tauri-apps/api/event");
-  if (!unlistenJoined) {
-    unlistenJoined = await listen("voice://joined", (event) => {
-      voiceJoin.channelInfo = event.payload;
-      voiceJoin.status = "joined";
-    });
-  }
-  // Si el nodo cierra la conexión, el backend ya limpió la voz.
-  if (!unlistenClosed) {
-    unlistenClosed = await listen("connection://closed", () => resetVoiceState());
-  }
+  unlistenClosed = await listen("connection://closed", () => resetVoiceState());
 }
 
 function errorMessage(err) {

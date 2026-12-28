@@ -967,8 +967,13 @@ mod tests {
         };
         let (a_id, a_tok, mut a) = mk();
         let (b_id, b_tok, mut b) = mk();
-        a.accept_peer_token(b_id, &b_tok, 1).unwrap();
-        b.accept_peer_token(a_id, &a_tok, 1).unwrap();
+        let nonce_of = |c: &E2eChannel, tok: &str| match KeyExchangePayload::decode(&c.identity_payload(tok)).unwrap() {
+            KeyExchangePayload::Identity { nonce, .. } => nonce,
+            other => panic!("expected Identity, got {other:?}"),
+        };
+        let (a_nonce, b_nonce) = (nonce_of(&a, &a_tok), nonce_of(&b, &b_tok));
+        a.accept_peer_token(b_id, &b_tok, b_nonce, 1).unwrap();
+        b.accept_peer_token(a_id, &a_tok, a_nonce, 1).unwrap();
         let KeyExchangePayload::SenderKey { wrapped } = a.wrapped_own_key_for(b_id).unwrap() else { panic!() };
         b.accept_sender_key(a_id, &wrapped).unwrap();
         let KeyExchangePayload::SenderKey { wrapped } = b.wrapped_own_key_for(a_id).unwrap() else { panic!() };
