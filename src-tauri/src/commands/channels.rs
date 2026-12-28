@@ -6,6 +6,7 @@ use tauri::State;
 use entropy_protocol::e2e::E2eChannel;
 use entropy_protocol::messages::{ClientMessage, JoinChannelMessage, JoinedChannelMessage, LeaveChannelMessage};
 use entropy_protocol::types::{ChannelId, ChannelType, UserId};
+use entropy_protocol::voice_bind::VoiceBindKey;
 
 use crate::commands::connection::send_all;
 use crate::crypto::e2e_client::offers_for;
@@ -186,7 +187,7 @@ async fn join_inner(
 
     // D5 ordering: start() completes fully BEFORE the voice_session mutex
     // is ever touched.
-    let session = start_voice_session(state, &node_ip, port_udp, cid, self_id)
+    let session = start_voice_session(state, &node_ip, port_udp, cid, self_id, joined.voice_bind_key.clone())
     .await
     .map_err(|e| format!("no se pudo iniciar la sesión de voz: {e}"))?;
 
@@ -287,13 +288,14 @@ async fn start_voice_session(
     port_udp: u16,
     cid: ChannelId,
     self_id: UserId,
+    bind_key: VoiceBindKey,
 ) -> anyhow::Result<VoiceSession> {
     #[cfg(test)]
     {
         let mode = *state.test_audio.lock().unwrap();
         match mode {
             crate::state::TestAudio::WithoutAudio => {
-                return VoiceSession::start_without_audio(node_ip, port_udp, cid, self_id).await;
+                return VoiceSession::start_without_audio(node_ip, port_udp, cid, self_id, bind_key).await;
             }
             crate::state::TestAudio::Fail => anyhow::bail!("audio de prueba no disponible"),
             crate::state::TestAudio::Real => {}
@@ -304,6 +306,7 @@ async fn start_voice_session(
         port_udp,
         cid,
         self_id,
+        bind_key,
         state.e2e.clone(),
         state.mic_muted.clone(),
         state.audio_muted.clone(),
@@ -499,6 +502,7 @@ mod tests {
                 channel_id,
                 channel_type: ChannelType::Voice,
                 existing_participants: vec![expected_participant_for_server],
+                voice_bind_key: entropy_protocol::voice_bind::VoiceBindKey::generate(),
             });
             crate::test_support::send_framed(&mut send, &joined).await;
 
@@ -597,6 +601,7 @@ mod tests {
                 channel_id: expected_cid,
                 channel_type: ChannelType::Voice,
                 existing_participants: vec![],
+                voice_bind_key: entropy_protocol::voice_bind::VoiceBindKey::generate(),
             });
             crate::test_support::send_framed(&mut send, &joined).await;
 
@@ -798,6 +803,124 @@ mod tests {
         assert_no_voice_state(&app.state::<AppState>()).await;
     }
 
+    /// Next bind request for `channel` that reaches the fake node's UDP socket.
+    async fn next_bind_request(udp: &tokio::net::UdpSocket, channel: ChannelId) -> (UserId, [u8; 32], std::net::SocketAddr) {
+        use entropy_protocol::voice_bind::BindDatagram;
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, from) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
+                .await
+                .expect("the voice session must send a bind request")
+                .unwrap();
+            if let Ok(BindDatagram::Request { channel_id, user_id, tag }) = BindDatagram::parse(&buf[..n]) {
+                if channel_id == channel {
+                    return (user_id, tag, from);
+                }
+            }
+        }
+    }
+
+    /// S7: each join brings a new key, and the new voice session binds with it.
+    #[tokio::test]
+    async fn a_session_from_a_second_join_binds_with_the_new_key() {
+        use entropy_protocol::voice_bind::BindServer;
+        let app = make_test_app_without_audio();
+        let node = FakeNode::bind().await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut side = connect(&app, &node, udp.local_addr().unwrap().port()).await;
+        let (a, b) = (ChannelId::new(), ChannelId::new());
+        let (first_key, second_key) = (VoiceBindKey::generate(), VoiceBindKey::generate());
+
+        let (result, ()) = tokio::join!(join_voice_channel(app.state::<AppState>(), a.to_string()), async {
+            match side.next(5).await {
+                ClientMessage::JoinChannel(m) => assert_eq!(m.channel_id, a),
+                other => panic!("expected JoinChannel, got {other:?}"),
+            }
+            side.reply_joined_with_key(a, first_key.clone()).await;
+        });
+        result.expect("first join");
+        let (user, tag, from) = next_bind_request(&udp, a).await;
+        let now = std::time::Instant::now();
+        assert!(BindServer::new(first_key.clone(), a, user).on_request(&tag, from, now).is_some());
+
+        let (result, ()) = tokio::join!(join_voice_channel(app.state::<AppState>(), b.to_string()), async {
+            assert!(matches!(side.next(5).await, ClientMessage::LeaveChannel(_)));
+            match side.next(5).await {
+                ClientMessage::JoinChannel(m) => assert_eq!(m.channel_id, b),
+                other => panic!("expected JoinChannel, got {other:?}"),
+            }
+            side.reply_joined_with_key(b, second_key.clone()).await;
+        });
+        result.expect("second join");
+        let (user, tag, from) = next_bind_request(&udp, b).await;
+        assert!(
+            BindServer::new(second_key, b, user).on_request(&tag, from, now).is_some(),
+            "the new session binds with the new key"
+        );
+        assert!(BindServer::new(first_key, b, user).on_request(&tag, from, now).is_none(), "never with the old key");
+    }
+
+    /// Integration check against a real `entropy-node` (not run by default).
+    /// Start a node on loopback whose `auth.bff_public_key` is the test BFF
+    /// key (`test_support::fake_auth_session`) and whose `owner_user_id` is
+    /// `ENTROPY_IT_OWNER`, then run with `--ignored` and
+    /// `ENTROPY_IT_QUIC`, `ENTROPY_IT_UDP`, `ENTROPY_IT_OWNER` set. The owner
+    /// creates a voice channel; two clients join it, and both voice sessions
+    /// must complete the UDP bind with the node.
+    #[tokio::test]
+    #[ignore = "needs a running entropy-node (see the doc comment)"]
+    async fn real_node_binds_the_udp_address_of_both_participants() {
+        use entropy_protocol::messages::CreateChannelMessage;
+        fn env<T: std::str::FromStr>(name: &str) -> T {
+            let bff_key = entropy_protocol::auth::encode_verifying_key(&crate::test_support::fake_auth_session().bff_key);
+            std::env::var(name)
+                .unwrap_or_else(|_| panic!("{name} is not set; the node needs auth.bff_public_key = {bff_key}"))
+                .parse()
+                .ok()
+                .expect(name)
+        }
+        let (quic, udp): (u16, u16) = (env("ENTROPY_IT_QUIC"), env("ENTROPY_IT_UDP"));
+        let owner = crate::test_support::auth_session_for(env("ENTROPY_IT_OWNER"));
+
+        // The owner creates the channel over its own signaling connection.
+        let conn = quic_client::connect("127.0.0.1", quic, None).await.expect("QUIC to the node");
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = ClientMessage::Hello(entropy_protocol::messages::HelloMessage {
+            user_id: owner.user_id,
+            protocol_version: entropy_protocol::constants::PROTOCOL_VERSION,
+            session_token: owner.session_token.clone(),
+        });
+        quic_client::send_framed(&mut send, &hello).await.unwrap();
+        let reply: ServerMessage = serde_json::from_slice(&quic_client::recv_framed(&mut recv).await.unwrap()).unwrap();
+        assert!(matches!(reply, ServerMessage::Welcome(_)), "{reply:?}");
+        let create = ClientMessage::CreateChannel(CreateChannelMessage { name: "it-voice".into(), channel_type: ChannelType::Voice });
+        quic_client::send_framed(&mut send, &create).await.unwrap();
+        let channel = match serde_json::from_slice(&quic_client::recv_framed(&mut recv).await.unwrap()).unwrap() {
+            ServerMessage::ChannelCreated(m) => m.channel.channel_id,
+            other => panic!("expected ChannelCreated, got {other:?}"),
+        };
+        conn.close(0u32.into(), b"done");
+
+        let apps = [crate::test_support::make_test_app_without_audio(), crate::test_support::make_test_app_without_audio()];
+        for app in &apps {
+            connect_to_node(app.state::<AppState>(), app.handle().clone(), "127.0.0.1".into(), udp, quic, None)
+                .await
+                .expect("connect to the real node");
+            join_voice_channel(app.state::<AppState>(), channel.to_string()).await.expect("join the real node's channel");
+        }
+        for (i, app) in apps.iter().enumerate() {
+            let mut bound = false;
+            for _ in 0..100 {
+                bound = app.state::<AppState>().voice_session.lock().await.as_ref().is_some_and(|s| s.is_bound());
+                if bound {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(bound, "client {i} must complete the UDP bind with the real node");
+        }
+    }
+
     /// S5: a channel peer only ever receives the identity token, both when we
     /// offer (joining) and when we answer (somebody else joins).
     #[tokio::test]
@@ -830,6 +953,7 @@ mod tests {
                 channel_id: channel,
                 channel_type: ChannelType::Voice,
                 existing_participants: vec![UserInfo { user_id: peer.user_id, username: "peer".into() }],
+                voice_bind_key: entropy_protocol::voice_bind::VoiceBindKey::generate(),
             });
             send_framed(&mut side.send, &reply).await;
         });

@@ -22,7 +22,8 @@ Cliente de escritorio para una plataforma de comunicación en tiempo real para e
 - **Runtime:** Tauri 2 — envuelve el frontend Svelte en una ventana nativa
 - **Backend:** Rust (tokio, async)
 - **Audio:** cpal (captura/playback cross-platform) + Opus (codec)
-- **Red:** UDP (voz) + QUIC via quinn (señalización/texto)
+- **Red:** UDP (voz) + QUIC via quinn (señalización/texto). Antes de enviar voz, el cliente enlaza su dirección UDP con el nodo mediante un reto-respuesta con la clave de cada unión al canal (`entropy_protocol::voice_bind`) y lo repite cada 5 s, lo que también mantiene abierto el NAT
+- **Anti-repetición:** cada paquete de voz se acepta una sola vez (ventana deslizante de `E2eChannel::open`)
 - **Cifrado:** X25519 ECDH (key exchange) + AES-256-GCM (voz y mensajes)
 
 ---

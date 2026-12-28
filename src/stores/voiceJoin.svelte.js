@@ -58,7 +58,9 @@ export async function joinVoiceChannelByName(name) {
  * Suscribe (una sola vez) el evento `voice://joined`, emitido por
  * `connection.rs` tras correlacionar la respuesta `JoinedChannel` del nodo
  * (design.md D9) — refleja un join confirmado incluso si no lo originó
- * esta invocación local.
+ * esta invocación local. El payload es `VoiceJoinedEvent`
+ * (`channel_id`, `channel_type`, `existing_participants`): el backend nunca
+ * envía la clave de enlace UDP (`voice_bind_key`) a la interfaz web.
  */
 export async function listenForVoiceJoinedEvent() {
   if (!isTauri()) return;

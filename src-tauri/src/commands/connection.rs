@@ -6,8 +6,28 @@ use tokio::sync::{oneshot, Mutex};
 use crate::signaling::quic_client;
 use crate::state::{AppState, NodeConnection};
 
+/// Payload de `voice://joined` para la interfaz web: `JoinedChannelMessage` sin
+/// `voice_bind_key`, que nunca sale del backend (S7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceJoinedEvent {
+    pub channel_id: entropy_protocol::types::ChannelId,
+    pub channel_type: entropy_protocol::types::ChannelType,
+    pub existing_participants: Vec<entropy_protocol::types::UserInfo>,
+}
+
+impl From<&JoinedChannelMessage> for VoiceJoinedEvent {
+    fn from(joined: &JoinedChannelMessage) -> Self {
+        Self {
+            channel_id: joined.channel_id,
+            channel_type: joined.channel_type,
+            existing_participants: joined.existing_participants.clone(),
+        }
+    }
+}
+
 /// Tauri event emitted on the frontend once `ServerMessage::JoinedChannel`
-/// is dispatched (design.md D9).
+/// is dispatched (design.md D9). Its payload is a `VoiceJoinedEvent`: never
+/// the bind key.
 const EVENT_VOICE_JOINED: &str = "voice://joined";
 
 /// Evento emitido cuando el nodo cierra la conexión actual (no al desconectar a pedido).
@@ -146,10 +166,10 @@ async fn finish_connect<R: tauri::Runtime>(
 ) -> ConnectionInfo {
     let my_identity_token = session.identity_token.clone();
 
-    // Persistir el user_id EXACTO enviado en Hello: el SFU aprende la
-    // dirección UDP y excluye al emisor propio keyed por este id, así que
-    // una VoiceSession que generara uno nuevo rompería address-learning y
-    // self-echo exclusion en silencio (design.md Open Questions).
+    // Persistir el user_id EXACTO enviado en Hello: el enlace UDP de voz
+    // (`voice_bind`) y la exclusión del emisor propio en el SFU van keyed por
+    // este id, así que una VoiceSession que generara uno nuevo no podría
+    // enlazar su dirección y rompería la self-echo exclusion.
     *state.self_user_id.write().await = Some(session.user_id);
 
     let node_id = welcome.node_id.to_string();
@@ -189,7 +209,7 @@ async fn finish_connect<R: tauri::Runtime>(
                     Ok(server_msg) => {
                         let dispatched = dispatch_server_message(server_msg, &pending_join, &e2e, &my_identity_token).await;
                         if let Some(joined) = dispatched.joined {
-                            if let Err(e) = app.emit(EVENT_VOICE_JOINED, &joined) {
+                            if let Err(e) = app.emit(EVENT_VOICE_JOINED, VoiceJoinedEvent::from(&joined)) {
                                 tracing::warn!(error = %e, "failed to emit voice://joined event");
                             }
                         }
@@ -403,6 +423,7 @@ mod tests {
             channel_id,
             channel_type: ChannelType::Voice,
             existing_participants: vec![],
+            voice_bind_key: entropy_protocol::voice_bind::VoiceBindKey::generate(),
         }
     }
 
@@ -513,11 +534,12 @@ mod tests {
     // `voice://joined` event emission end to end.
     // -----------------------------------------------------------------
 
-    #[tokio::test]
-    async fn connect_to_node_dispatches_joined_channel_and_emits_event() {
+    /// Connects to a fake node that sends `joined` after Welcome; returns
+    /// the `voice://joined` payload the web UI receives.
+    async fn emitted_joined_payload(joined: JoinedChannelMessage) -> String {
         let node = crate::test_support::FakeNode::bind().await;
         let node_addr = node.addr;
-        let expected_channel_id = ChannelId::new();
+        let expected_channel_id = joined.channel_id;
 
         // Keeps the fake node's QUIC connection alive until the test has
         // finished reading from it. Dropping the connection right after the
@@ -545,8 +567,7 @@ mod tests {
             // its recv loop before sending the next message on the stream.
             tokio::time::sleep(Duration::from_millis(150)).await;
 
-            let joined = ServerMessage::JoinedChannel(sample_joined(expected_channel_id));
-            crate::test_support::send_framed(&mut send, &joined).await;
+            crate::test_support::send_framed(&mut send, &ServerMessage::JoinedChannel(joined)).await;
 
             let _ = keep_alive_rx.await;
         });
@@ -578,12 +599,38 @@ mod tests {
             .await
             .expect("blocking recv task must not panic")
             .expect("voice://joined event must be emitted");
-        let emitted_msg: JoinedChannelMessage =
-            serde_json::from_str(&emitted).expect("emitted payload must deserialize");
-        assert_eq!(emitted_msg.channel_id, expected_channel_id);
 
         let _ = keep_alive_tx.send(());
         server_task.await.expect("fake node task must not panic");
+        emitted
+    }
+
+    #[tokio::test]
+    async fn connect_to_node_dispatches_joined_channel_and_emits_event() {
+        let expected_channel_id = ChannelId::new();
+        let emitted = emitted_joined_payload(sample_joined(expected_channel_id)).await;
+        let emitted_msg: VoiceJoinedEvent =
+            serde_json::from_str(&emitted).expect("emitted payload must deserialize");
+        assert_eq!(emitted_msg.channel_id, expected_channel_id);
+    }
+
+    /// S7: the bind key never reaches the web UI; the fields it uses remain.
+    #[tokio::test]
+    async fn the_voice_joined_event_does_not_carry_the_bind_key() {
+        let channel_id = ChannelId::new();
+        let peer = entropy_protocol::types::UserInfo { user_id: entropy_protocol::types::UserId::new(), username: "peer".into() };
+        let mut joined = sample_joined(channel_id);
+        joined.existing_participants = vec![peer.clone()];
+        let encoded_key = serde_json::to_value(&joined.voice_bind_key).unwrap().as_str().unwrap().to_string();
+
+        let emitted = emitted_joined_payload(joined).await;
+
+        assert!(!emitted.contains(&encoded_key), "the key must not reach the web UI: {emitted}");
+        let value: serde_json::Value = serde_json::from_str(&emitted).unwrap();
+        assert!(value.get("voice_bind_key").is_none(), "no voice_bind_key field: {emitted}");
+        assert_eq!(value["channel_id"], serde_json::json!(channel_id.to_string()));
+        assert_eq!(value["channel_type"], serde_json::to_value(ChannelType::Voice).unwrap());
+        assert_eq!(value["existing_participants"], serde_json::to_value(vec![peer]).unwrap());
     }
 
     // -----------------------------------------------------------------

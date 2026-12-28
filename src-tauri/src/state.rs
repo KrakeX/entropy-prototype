@@ -50,8 +50,8 @@ pub struct AppState {
     pub quic_send: Arc<Mutex<Option<quinn::SendStream>>>,
     /// `UserId` enviado en el Hello de la sesión actual (None si desconectado).
     /// Debe ser EXACTAMENTE el id enviado al nodo, nunca uno regenerado: el
-    /// SFU aprende la dirección UDP y excluye al emisor propio keyed por este
-    /// id (design.md Open Questions — self_id provenance).
+    /// enlace UDP de voz (`voice_bind`) y la exclusión del emisor propio en el
+    /// SFU van keyed por este id (design.md Open Questions — self_id provenance).
     pub self_user_id: Arc<RwLock<Option<UserId>>>,
     /// Sesión de voz activa (None si no hay ninguna en curso). `Option` en
     /// lugar de un mapa: el cliente solo puede estar en un canal a la vez.

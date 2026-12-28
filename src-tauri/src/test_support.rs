@@ -125,10 +125,15 @@ pub fn make_test_app() -> tauri::App<tauri::test::MockRuntime> {
 
 /// A session as `login` would build it, signed by a test BFF key.
 pub fn fake_auth_session() -> crate::commands::auth::AuthSession {
-    use entropy_protocol::{auth, e2e::E2eIdentity, types::UserId};
+    auth_session_for(entropy_protocol::types::UserId::new())
+}
+
+/// Like `fake_auth_session`, for a given user (the real-node check needs the
+/// node's configured owner).
+pub fn auth_session_for(user_id: entropy_protocol::types::UserId) -> crate::commands::auth::AuthSession {
+    use entropy_protocol::{auth, e2e::E2eIdentity};
     let key = auth::signing_key_from_secret("secreto-del-bff-de-pruebas-del-cliente-32").unwrap();
     let identity = E2eIdentity::generate();
-    let user_id = UserId::new();
     let session_token = auth::sign_session_token(
         &key,
         &auth::SessionClaims { sub: user_id, username: "tester".into(), iat: 0, exp: i64::MAX },
@@ -190,10 +195,15 @@ impl NodeSide {
     }
 
     pub async fn reply_joined(&mut self, channel_id: ChannelId) {
+        self.reply_joined_with_key(channel_id, entropy_protocol::voice_bind::VoiceBindKey::generate()).await;
+    }
+
+    pub async fn reply_joined_with_key(&mut self, channel_id: ChannelId, voice_bind_key: entropy_protocol::voice_bind::VoiceBindKey) {
         let joined = ServerMessage::JoinedChannel(JoinedChannelMessage {
             channel_id,
             channel_type: ChannelType::Voice,
             existing_participants: vec![],
+            voice_bind_key,
         });
         send_framed(&mut self.send, &joined).await;
     }

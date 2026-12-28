@@ -2,36 +2,81 @@
 //! Unit). Framing real, definido en `entropy_protocol::voice` (nunca
 //! reimplementado aquí a mano): `[header_len: u32 BE][bincode(VoiceHeader)]
 //! [payload]`. El payload de voz va SIEMPRE cifrado E2E
-//! (`entropy_protocol::e2e`); solo los paquetes de silencio/keepalive viajan
-//! vacíos.
+//! (`entropy_protocol::e2e`).
+//!
+//! Antes de la voz, la dirección UDP se enlaza con el nodo
+//! (`entropy_protocol::voice_bind`): el nodo no aprende direcciones de los
+//! paquetes de voz, solo reenvía desde y hacia la dirección que el cliente
+//! probó controlar con la clave de `JoinedChannel`. La tarea de envío manda
+//! los `Request` (cada `BIND_RETRY_INTERVAL` hasta el primer `Ack`, después
+//! cada `REBIND_INTERVAL`); la de recepción contesta los retos y reconoce el
+//! `Ack`. Comparten solo un `AtomicBool` (`bound`). El reenlace periódico
+//! también mantiene abierto el mapeo del NAT, así que ya no hay paquetes de
+//! silencio de arranque ni keepalive.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use entropy_protocol::e2e::E2eChannel;
+use entropy_protocol::e2e::{E2eChannel, E2eError};
 use entropy_protocol::types::{ChannelId, UserId};
 use entropy_protocol::voice::{VoiceFlags, VoiceHeader, VoicePacket, VoicePacketError};
+use entropy_protocol::voice_bind::{is_bind_datagram, BindClient, ClientStep, BIND_RETRY_INTERVAL, REBIND_INTERVAL};
 use ringbuf::traits::{Consumer, Observer, Producer};
 use tokio::sync::mpsc;
 
 use crate::voice::codec::{VoiceDecoder, FRAME_SAMPLES};
 use crate::voice::mixer::mix_frames;
-use crate::voice::session::keepalive_due;
 
-/// Keepalive interval (design.md D4): sits inside the proposal's 15-25s
-/// window and well under RFC 4787's 2-minute MUST floor. A `tokio::time::
-/// interval` fires on this cadence; whether a packet actually goes out on
-/// each tick is gated by `keepalive_due` (task 3.1) so active mic traffic
-/// never produces a redundant keepalive-only packet.
-pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(18);
+/// Sin `Ack` durante este tiempo, se avisa una vez en el log: la voz no
+/// funciona y no hay otra señal (no hay UI para esto).
+pub const BIND_WARN_AFTER: Duration = Duration::from_secs(5);
+
+/// Tiempos del enlace UDP. Los de producción vienen de `entropy_protocol`;
+/// las pruebas inyectan otros más cortos.
+#[derive(Debug, Clone, Copy)]
+pub struct BindTiming {
+    /// Cada cuánto se repite el `Request` mientras no llegó el primer `Ack`.
+    pub retry: Duration,
+    /// Cada cuánto se reenlaza una vez enlazado (cambios de NAT).
+    pub rebind: Duration,
+    /// Cuándo avisar que el enlace no se completa.
+    pub warn_after: Duration,
+}
+
+impl Default for BindTiming {
+    fn default() -> Self {
+        Self { retry: BIND_RETRY_INTERVAL, rebind: REBIND_INTERVAL, warn_after: BIND_WARN_AFTER }
+    }
+}
+
+/// Decide cuándo avisar que el enlace no se completó: una sola vez, pasado
+/// `after` desde `started`, y nunca si ya está enlazado. Tiempo inyectado.
+pub struct BindWarning {
+    started: Instant,
+    after: Duration,
+    warned: bool,
+}
+
+impl BindWarning {
+    pub fn new(started: Instant, after: Duration) -> Self {
+        Self { started, after, warned: false }
+    }
+
+    /// `true` exactamente una vez: la primera llamada sin enlace pasado el umbral.
+    pub fn due(&mut self, now: Instant, bound: bool) -> bool {
+        if bound || self.warned || now.saturating_duration_since(self.started) < self.after {
+            return false;
+        }
+        self.warned = true;
+        true
+    }
+}
 
 /// Serializa un paquete de voz al framing de wire canónico. Delega
 /// completamente en `VoicePacket::to_bytes` — nunca reimplementa el layout
-/// a mano (design.md D6). No usado aún en producción fuera de tests — el
-/// send task lo invocará al codificar frames reales (Phase 2, S2).
-#[allow(dead_code)]
+/// a mano (design.md D6).
 pub fn pack(header: &VoiceHeader, payload: &[u8]) -> Vec<u8> {
     VoicePacket::new(header.clone(), payload.to_vec()).to_bytes()
 }
@@ -39,7 +84,6 @@ pub fn pack(header: &VoiceHeader, payload: &[u8]) -> Vec<u8> {
 /// Deserializa un paquete de voz desde bytes UDP crudos. Delega completamente
 /// en `VoicePacket::from_bytes` — nunca parsea campos individuales a mano
 /// (design.md D6).
-#[allow(dead_code)]
 pub fn unpack(buf: &[u8]) -> Result<(VoiceHeader, Vec<u8>), VoicePacketError> {
     let packet = VoicePacket::from_bytes(buf)?;
     Ok((packet.header, packet.payload))
@@ -108,8 +152,9 @@ pub enum Incoming {
 }
 
 /// Valida y descifra un paquete recibido. Descarta: malformados, propios,
-/// silencios, audio en claro (rechazado por política) y los que no se pueden
-/// descifrar (sin clave del emisor o alterados).
+/// silencios (otros clientes pueden mandarlos), audio en claro (rechazado por
+/// política), repetidos (la ventana anti-repetición de `E2eChannel::open`) y
+/// los que no se pueden descifrar (sin clave del emisor o alterados).
 pub fn open_packet(e2e: &StdMutex<Option<E2eChannel>>, buf: &[u8], self_id: UserId) -> Incoming {
     let Ok((header, payload)) = unpack(buf) else {
         return Incoming::Dropped("malformado");
@@ -123,80 +168,108 @@ pub fn open_packet(e2e: &StdMutex<Option<E2eChannel>>, buf: &[u8], self_id: User
     if !header.flags.is_encrypted() {
         return Incoming::Dropped("audio sin cifrar");
     }
-    let guard = e2e.lock().unwrap();
-    let Some(channel) = guard.as_ref() else {
+    let mut guard = e2e.lock().unwrap();
+    let Some(channel) = guard.as_mut() else {
         return Incoming::Dropped("sin estado E2E");
     };
     match channel.open(&header, &payload) {
         Ok(opus) => Incoming::Frame { sender: header.sender_id, opus },
+        Err(E2eError::Replayed) => Incoming::Dropped("repetido"),
         Err(_) => Incoming::Dropped("no se pudo descifrar"),
     }
 }
 
-/// Builds and sends one header-only, empty-payload, `is_silence()` packet
-/// (design.md D4) — used both for the join-time bootstrap send (task 3.2)
-/// and every keepalive send (task 3.3). Never Opus-shaped garbage, never a
-/// real encoded silent frame: the SFU relays it verbatim to every peer, so
-/// the payload must cost nothing to decode-skip on the receiving end
-/// (receiver rule: check `is_silence()` before ever touching the decoder).
-/// Send errors are `warn`-logged and dropped, never fatal (#32's UDP
-/// policy, mirrored from the rest of this module).
-async fn send_silence_packet(
-    socket: &tokio::net::UdpSocket,
-    channel_id: ChannelId,
-    sender_id: UserId,
-    sequence: u32,
-) {
-    let header = VoiceHeader {
-        version: 1,
-        flags: VoiceFlags::empty().with_silence(),
-        sequence,
-        timestamp_ms: 0,
-        channel_id,
-        sender_id,
-    };
-    let bytes = pack(&header, &[]);
-    if let Err(e) = socket.send(&bytes).await {
-        tracing::warn!(error = %e, "failed to send silence/keepalive voice packet");
+/// Qué es un datagrama recibido del nodo.
+#[derive(Debug, PartialEq)]
+pub enum Routed {
+    /// Datagrama de enlace (`EVB1`), ya procesado por el `BindClient`.
+    Bind(ClientStep),
+    /// Paquete de voz, ya validado y descifrado (o descartado).
+    Voice(Incoming),
+}
+
+/// Clasifica un datagrama: los de enlace van siempre al `BindClient`, sean
+/// válidos o no, y nunca al camino de voz. `e2e` es `None` si la sesión no
+/// tiene audio (pruebas de red).
+pub fn route_datagram(
+    bind: &mut BindClient,
+    e2e: Option<&StdMutex<Option<E2eChannel>>>,
+    buf: &[u8],
+    self_id: UserId,
+) -> Routed {
+    if is_bind_datagram(buf) {
+        return Routed::Bind(bind.handle(buf));
+    }
+    match e2e {
+        Some(e2e) => Routed::Voice(open_packet(e2e, buf, self_id)),
+        None => Routed::Voice(Incoming::Dropped("sin audio")),
     }
 }
 
-/// Send task (design.md D6): sends the D4 join-time bootstrap silence packet
-/// once, immediately, before entering the loop (task 3.2 — this MUST happen
-/// before any mic-derived frame could possibly leave, which is exactly why
-/// it is the first statement here rather than a `select!` branch). Then
-/// `select!`s over: a 5ms drain tick (Phase 2/3 audio-drain wiring is out of
-/// this slice's scope per design.md's Phase-3 note in `session.rs` — this
-/// branch stays an inert placeholder here, same as Phase 1), an
-/// `keepalive_interval` tick gated on `keepalive_due` (task 3.1/3.3), and
-/// shutdown. `last_sent_at` tracks the most recent voice packet send so an
-/// actively-talking session never emits a redundant keepalive.
+/// Tarea de envío (design.md D6). Primero, y antes que cualquier otra cosa, el
+/// `Request` de enlace; después `select!` sobre:
+/// - el enlace: repite el `Request` cada `timing.retry` hasta el primer `Ack`
+///   (la tarea de recepción pone `bound`) y cada `timing.rebind` después. Sigue
+///   aunque el micrófono esté muteado: el reenlace es lo que mantiene la dirección
+///   (y el NAT) vigente. Sin `Ack` pasado `timing.warn_after`, avisa una vez.
+/// - el micrófono (cada 5 ms): Opus → cifrado → UDP. Antes del primer `Ack`, y
+///   muteado, el audio capturado se descarta: no se encola para mandarlo después.
+///   Un reenlace en curso no corta la voz (`bound` nunca vuelve a `false`).
+/// - el apagado.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_send_task(
     socket: Arc<tokio::net::UdpSocket>,
     channel_id: ChannelId,
     self_id: UserId,
-    keepalive_interval_duration: Duration,
+    bind_request: Vec<u8>,
+    bound: Arc<AtomicBool>,
+    timing: BindTiming,
     mut shutdown_rx: mpsc::Receiver<()>,
     mut audio: Option<SendAudio>,
 ) {
     let mut drain_interval = tokio::time::interval(Duration::from_millis(5));
-    let mut keepalive_interval = tokio::time::interval(keepalive_interval_duration);
+    let mut warning = BindWarning::new(Instant::now(), timing.warn_after);
+    // Ya visto `bound` aquí: desde entonces el enlace se repite cada `rebind`.
+    let mut bound_seen = false;
+    let next_bind = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(next_bind);
 
     let mut sequence: u32 = 0;
-    send_silence_packet(&socket, channel_id, self_id, sequence).await;
-    sequence += 1;
-    let mut last_sent_at = Instant::now();
 
     loop {
         tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => {
+                tracing::debug!("voice send task received shutdown signal, stopping");
+                break;
+            }
+            _ = &mut next_bind => {
+                if let Err(e) = socket.send(&bind_request).await {
+                    tracing::warn!(error = %e, "no se pudo enviar el pedido de enlace UDP");
+                }
+                let is_bound = bound.load(Ordering::Acquire);
+                if warning.due(Instant::now(), is_bound) {
+                    tracing::warn!(
+                        after_secs = timing.warn_after.as_secs(),
+                        "el nodo no confirmó el enlace UDP: la voz no funciona hasta que lo haga"
+                    );
+                }
+                let wait = if is_bound { timing.rebind } else { timing.retry };
+                next_bind.as_mut().reset(tokio::time::Instant::now() + wait);
+            }
             _ = drain_interval.tick() => {
+                let is_bound = bound.load(Ordering::Acquire);
+                if is_bound && !bound_seen {
+                    bound_seen = true;
+                    next_bind.as_mut().reset(tokio::time::Instant::now() + timing.rebind);
+                }
                 // Micrófono → Opus → cifrado → UDP, un frame de 20 ms a la vez.
                 let Some(a) = audio.as_mut() else { continue };
                 while a.capture.occupied_len() >= FRAME_SAMPLES {
                     let mut pcm = [0.0f32; FRAME_SAMPLES];
                     a.capture.pop_slice(&mut pcm);
-                    if a.mic_muted.load(Ordering::Relaxed) {
-                        continue; // muteado: se descarta, no se envía
+                    if !is_bound || a.mic_muted.load(Ordering::Relaxed) {
+                        continue; // sin enlace o muteado: se descarta, no se envía
                     }
                     let opus = match a.encoder.encode(&pcm) {
                         Ok(bytes) => bytes.to_vec(),
@@ -212,29 +285,21 @@ pub async fn run_send_task(
                         tracing::warn!(error = %e, "fallo al enviar un frame de voz");
                     }
                     sequence = sequence.wrapping_add(1);
-                    last_sent_at = Instant::now();
                 }
-            }
-            _ = keepalive_interval.tick() => {
-                if keepalive_due(last_sent_at, Instant::now(), keepalive_interval_duration) {
-                    send_silence_packet(&socket, channel_id, self_id, sequence).await;
-                    sequence = sequence.wrapping_add(1);
-                    last_sent_at = Instant::now();
-                }
-            }
-            _ = shutdown_rx.recv() => {
-                tracing::debug!("voice send task received shutdown signal, stopping");
-                break;
             }
         }
     }
 }
 
-/// Tarea de recepción: UDP → descifrado → Opus → cola por emisor; cada 20 ms
-/// mezcla un frame de cada emisor y lo entrega a los parlantes.
+/// Tarea de recepción: los datagramas de enlace van al `BindClient` (contesta
+/// retos y, con el `Ack`, pone `bound`); la voz va UDP → descifrado → Opus →
+/// cola por emisor, y cada 20 ms se mezcla un frame de cada emisor y se entrega
+/// a los parlantes.
 pub async fn run_recv_task(
     socket: Arc<tokio::net::UdpSocket>,
     self_id: entropy_protocol::types::UserId,
+    mut bind: BindClient,
+    bound: Arc<AtomicBool>,
     mut shutdown_rx: mpsc::Receiver<()>,
     mut audio: Option<RecvAudio>,
 ) {
@@ -253,10 +318,26 @@ pub async fn run_recv_task(
                         continue;
                     }
                 };
-                let Some(a) = audio.as_ref() else { continue };
-                let (sender, opus) = match open_packet(&a.e2e, &buf[..n], self_id) {
-                    Incoming::Frame { sender, opus } => (sender, opus),
-                    Incoming::Dropped(reason) => {
+                let e2e = audio.as_ref().map(|a| a.e2e.as_ref());
+                let (sender, opus) = match route_datagram(&mut bind, e2e, &buf[..n], self_id) {
+                    Routed::Bind(ClientStep::Send(response)) => {
+                        if let Err(e) = socket.send(&response).await {
+                            tracing::warn!(error = %e, "no se pudo contestar el reto de enlace UDP");
+                        }
+                        continue;
+                    }
+                    Routed::Bind(ClientStep::Bound) => {
+                        if !bound.swap(true, Ordering::AcqRel) {
+                            tracing::info!("dirección UDP de voz enlazada con el nodo");
+                        }
+                        continue;
+                    }
+                    Routed::Bind(ClientStep::Ignored) => {
+                        tracing::trace!("datagrama de enlace inválido descartado");
+                        continue;
+                    }
+                    Routed::Voice(Incoming::Frame { sender, opus }) => (sender, opus),
+                    Routed::Voice(Incoming::Dropped(reason)) => {
                         tracing::trace!(reason, "paquete de voz descartado");
                         continue;
                     }
@@ -404,9 +485,10 @@ mod tests {
         }
     }
 
-    /// Task 1.4 [Req: Join-Time Bootstrap Silence Packet — packet shape]. A
-    /// silence packet round-trips with an empty payload and
-    /// `flags.is_silence() == true`.
+    /// Silence-flag framing: a silence packet round-trips with an empty
+    /// payload and `flags.is_silence() == true`. This client no longer sends
+    /// them (the UDP bind replaced the bootstrap/keepalive), but receivers
+    /// still recognise and drop them (`open_packet`).
     #[test]
     fn silence_packet_round_trips_with_empty_payload_and_flag_set() {
         let header = VoiceHeader {
@@ -449,144 +531,422 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Task 3.2 [Req: Join-Time Bootstrap Silence Packet — bootstrap
-    // precedes mic audio]. Real local UDP sockets, no hardware: a client
-    // socket connected to a "fake node" socket standing in for the SFU
-    // (same established pattern as session.rs's own tests).
+    // S7: authenticated UDP bind. Real loopback UDP; the fake node answers
+    // with the protocol's own `BindServer`. Short injected intervals keep
+    // the tests fast and independent of the real 500 ms / 5 s timings.
     // -----------------------------------------------------------------
 
-    /// The very first packet `run_send_task` ever puts on the wire is the
-    /// D4 bootstrap silence packet, sent before the `select!` loop (and
-    /// therefore before any drain-branch mic-derived frame could possibly
-    /// be sent) is even entered. The drain branch is an inert placeholder
-    /// in this slice (join/dispatch/keepalive layer only — the real capture
-    /// drain wiring is a named fast-follow, see the doc comment on
-    /// `run_send_task`), so this test proves the ordering structurally:
-    /// nothing else CAN race the bootstrap send in the current wiring.
-    #[tokio::test]
-    async fn send_task_sends_bootstrap_silence_packet_before_the_select_loop() {
-        let node_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("binding the fake node socket must succeed");
-        let node_addr = node_socket.local_addr().expect("local_addr must succeed");
+    use entropy_protocol::voice_bind::{BindDatagram, BindServer, VoiceBindKey, BIND_MAGIC};
+    use ringbuf::traits::Split;
+    use ringbuf::HeapRb;
+    use tokio::net::UdpSocket;
 
-        let client_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("binding the client socket must succeed");
-        client_socket
-            .connect(node_addr)
-            .await
-            .expect("connect must succeed");
-        let client_socket = Arc::new(client_socket);
+    const TIMING: BindTiming = BindTiming {
+        retry: Duration::from_millis(30),
+        rebind: Duration::from_millis(150),
+        warn_after: Duration::from_secs(5),
+    };
 
-        let channel_id = ChannelId::new();
-        let self_id = UserId::new();
-        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
-
-        let task = tokio::spawn(run_send_task(
-            Arc::clone(&client_socket),
-            channel_id,
-            self_id,
-            Duration::from_secs(60), // far outside this test's window — irrelevant here
-            shutdown_rx,
-            None,
-        ));
-
-        let mut buf = [0u8; 1500];
-        let (n, _addr) = tokio::time::timeout(Duration::from_secs(2), node_socket.recv_from(&mut buf))
-            .await
-            .expect("the bootstrap packet must arrive without hanging")
-            .expect("recv_from must succeed");
-
-        let (header, payload) = unpack(&buf[..n]).expect("bootstrap packet must unpack");
-        assert!(
-            header.flags.is_silence(),
-            "the very first packet sent must be a silence packet (design.md D4)"
-        );
-        assert!(payload.is_empty(), "bootstrap silence packet payload must be empty");
-        assert_eq!(header.channel_id, channel_id);
-        assert_eq!(header.sender_id, self_id);
-        assert_eq!(header.sequence, 0, "bootstrap packet consumes sequence 0");
-
-        let _ = shutdown_tx.send(()).await;
-        tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("send task must shut down without hanging")
-            .expect("send task must not panic");
+    /// What the fake node received.
+    #[derive(Debug, PartialEq)]
+    enum Got {
+        Request([u8; 32]),
+        Response([u8; 32]),
+        Voice,
+        Other,
     }
 
-    // -----------------------------------------------------------------
-    // Task 3.3 [Req: NAT Keepalive During Silence — fires within window].
-    // Short injected `keepalive_interval_duration`, never a real 15-25s
-    // wall-clock wait.
-    // -----------------------------------------------------------------
+    struct Node {
+        socket: UdpSocket,
+        server: BindServer,
+        client: Option<std::net::SocketAddr>,
+        /// Every voice packet received, in order.
+        voice: Vec<Vec<u8>>,
+    }
 
-    /// With no mic traffic (the drain branch is inert in this slice), a
-    /// second silence packet — the keepalive — arrives well within the
-    /// (short, injected) configured window after the bootstrap packet.
+    impl Node {
+        async fn next(&mut self, millis: u64) -> Option<Got> {
+            let mut buf = [0u8; 2048];
+            let (n, from) = tokio::time::timeout(Duration::from_millis(millis), self.socket.recv_from(&mut buf))
+                .await
+                .ok()?
+                .ok()?;
+            self.client = Some(from);
+            let data = &buf[..n];
+            Some(match BindDatagram::parse(data) {
+                Ok(BindDatagram::Request { tag, .. }) => Got::Request(tag),
+                Ok(BindDatagram::Response { tag, .. }) => Got::Response(tag),
+                Ok(_) => Got::Other,
+                Err(_) if unpack(data).is_ok() => {
+                    self.voice.push(data.to_vec());
+                    Got::Voice
+                }
+                Err(_) => Got::Other,
+            })
+        }
+
+        /// Everything received during `millis`.
+        async fn collect(&mut self, millis: u64) -> Vec<Got> {
+            let deadline = Instant::now() + Duration::from_millis(millis);
+            let mut out = Vec::new();
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match self.next(left.as_millis() as u64 + 1).await {
+                    Some(got) => out.push(got),
+                    None => break,
+                }
+            }
+            out
+        }
+
+        /// Next bind request (voice and other datagrams are recorded and skipped).
+        async fn request(&mut self) -> [u8; 32] {
+            loop {
+                match self.next(2000).await {
+                    Some(Got::Request(tag)) => return tag,
+                    Some(_) => continue,
+                    None => panic!("no bind request arrived"),
+                }
+            }
+        }
+
+        async fn response(&mut self) -> [u8; 32] {
+            loop {
+                match self.next(2000).await {
+                    Some(Got::Response(tag)) => return tag,
+                    Some(_) => continue,
+                    None => panic!("no bind response arrived"),
+                }
+            }
+        }
+
+        async fn send(&self, data: &[u8]) {
+            self.socket.send_to(data, self.client.expect("client address")).await.unwrap();
+        }
+
+        /// Answers a request with a real challenge.
+        async fn challenge(&mut self, tag: [u8; 32]) {
+            let challenge = self
+                .server
+                .on_request(&tag, self.client.unwrap(), Instant::now())
+                .expect("the client's request is valid");
+            self.send(&challenge).await;
+        }
+
+        /// Completes the challenge-response but returns the Ack instead of sending it.
+        async fn ack_for(&mut self, tag: [u8; 32]) -> Vec<u8> {
+            self.challenge(tag).await;
+            let response = self.response().await;
+            self.server
+                .on_response(&response, self.client.unwrap(), Instant::now())
+                .expect("the client's response is valid")
+        }
+
+        async fn answer(&mut self, tag: [u8; 32]) {
+            let ack = self.ack_for(tag).await;
+            self.send(&ack).await;
+        }
+
+        async fn bind(&mut self) {
+            let tag = self.request().await;
+            self.answer(tag).await;
+        }
+
+        /// Voice packets received during `millis`.
+        async fn voice_within(&mut self, millis: u64) -> usize {
+            let before = self.voice.len();
+            self.collect(millis).await;
+            self.voice.len() - before
+        }
+    }
+
+    struct Client {
+        me: UserId,
+        expected_request: [u8; 32],
+        mic: ringbuf::HeapProd<f32>,
+        muted: Arc<AtomicBool>,
+        peer_id: UserId,
+        peer: StdMutex<Option<E2eChannel>>,
+        /// Dropping them stops both tasks.
+        _stops: (mpsc::Sender<()>, mpsc::Sender<()>),
+    }
+
+    impl Client {
+        /// Pushes `frames` 20 ms frames of a tone into the capture ring.
+        fn speak(&mut self, frames: usize) {
+            let tone: Vec<f32> = (0..FRAME_SAMPLES * frames).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+            assert_eq!(self.mic.push_slice(&tone), tone.len());
+        }
+
+        /// Waits until the send task took everything out of the capture ring.
+        async fn drained(&self) {
+            for _ in 0..200 {
+                if self.mic.occupied_len() == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the send task never drained the capture ring");
+        }
+    }
+
+    fn tag_of(request: &[u8]) -> [u8; 32] {
+        match BindDatagram::parse(request) {
+            Ok(BindDatagram::Request { tag, .. }) => tag,
+            other => panic!("not a request: {other:?}"),
+        }
+    }
+
+    /// A client (send + recv task, with audio and E2E) and its fake node.
+    async fn start() -> (Node, Client) {
+        let (a_id, a, b_id, b, channel) = paired_channels();
+        let key = VoiceBindKey::generate();
+        let node_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(node_socket.local_addr().unwrap()).await.unwrap();
+        let socket = Arc::new(socket);
+
+        let (mic, capture) = HeapRb::<f32>::new(10 * FRAME_SAMPLES).split();
+        let muted = Arc::new(AtomicBool::new(false));
+        let bind = BindClient::new(key.clone(), channel, a_id);
+        let expected_request = tag_of(&bind.request());
+        let bound = Arc::new(AtomicBool::new(false));
+        let (send_stop, send_rx) = mpsc::channel(1);
+        let (recv_stop, recv_rx) = mpsc::channel(1);
+        let encoder = crate::voice::codec::VoiceEncoder::new(
+            crate::voice::codec::MAX_ENCODED_BYTES - entropy_protocol::e2e::VOICE_E2E_OVERHEAD,
+        )
+        .unwrap();
+        tokio::spawn(run_send_task(
+            Arc::clone(&socket),
+            channel,
+            a_id,
+            bind.request(),
+            Arc::clone(&bound),
+            TIMING,
+            send_rx,
+            Some(SendAudio { capture, encoder, e2e: Arc::new(a), mic_muted: Arc::clone(&muted) }),
+        ));
+        tokio::spawn(run_recv_task(socket, a_id, bind, bound, recv_rx, None));
+
+        let node = Node { socket: node_socket, server: BindServer::new(key, channel, a_id), client: None, voice: Vec::new() };
+        let client = Client {
+            me: a_id,
+            expected_request,
+            mic,
+            muted,
+            peer_id: b_id,
+            peer: b,
+            _stops: (send_stop, recv_stop),
+        };
+        (node, client)
+    }
+
+    /// S7: the first datagram is a bind request, and before the Ack only
+    /// (identical) requests leave, even while the microphone has audio.
     #[tokio::test]
-    async fn send_task_emits_a_keepalive_within_the_configured_silence_window() {
-        let node_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("binding the fake node socket must succeed");
-        let node_addr = node_socket.local_addr().expect("local_addr must succeed");
+    async fn the_first_datagram_is_a_bind_request_and_nothing_else_leaves_before_the_ack() {
+        let (mut node, mut client) = start().await;
+        client.speak(3);
 
-        let client_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("binding the client socket must succeed");
-        client_socket
-            .connect(node_addr)
-            .await
-            .expect("connect must succeed");
-        let client_socket = Arc::new(client_socket);
+        let got = node.collect(300).await;
+        assert!(got.len() >= 3, "it retries while unbound: {got:?}");
+        for g in &got {
+            assert_eq!(g, &Got::Request(client.expected_request), "only bind requests before the Ack: {got:?}");
+        }
+        assert!(node.voice.is_empty());
+    }
 
-        let channel_id = ChannelId::new();
-        let self_id = UserId::new();
-        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+    #[tokio::test]
+    async fn it_retries_when_the_request_is_lost() {
+        let (mut node, mut client) = start().await;
+        let _lost = node.request().await;
+        let retry = node.request().await;
+        node.answer(retry).await;
 
-        let short_window = Duration::from_millis(80);
-        let task = tokio::spawn(run_send_task(
-            Arc::clone(&client_socket),
-            channel_id,
-            self_id,
-            short_window,
-            shutdown_rx,
-            None,
+        client.speak(1);
+        assert_eq!(node.voice_within(300).await, 1, "bound after answering the retry");
+    }
+
+    #[tokio::test]
+    async fn it_retries_when_the_ack_is_lost() {
+        let (mut node, mut client) = start().await;
+        let tag = node.request().await;
+        let _lost_ack = node.ack_for(tag).await;
+
+        let retry = node.request().await;
+        assert!(node.voice.is_empty(), "no voice without an Ack");
+        node.answer(retry).await;
+
+        client.speak(1);
+        assert_eq!(node.voice_within(300).await, 1, "bound after the second Ack");
+    }
+
+    #[tokio::test]
+    async fn after_the_ack_encrypted_voice_flows() {
+        let (mut node, mut client) = start().await;
+        node.bind().await;
+
+        client.speak(2);
+        assert_eq!(node.voice_within(300).await, 2);
+        for packet in &node.voice {
+            match open_packet(&client.peer, packet, client.peer_id) {
+                Incoming::Frame { sender, .. } => assert_eq!(sender, client.me),
+                other => panic!("the peer must decrypt our voice: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_captured_before_the_bind_is_discarded_not_sent_later() {
+        let (mut node, mut client) = start().await;
+        client.speak(5);
+        client.drained().await;
+
+        node.bind().await;
+        assert_eq!(node.voice_within(200).await, 0, "audio from before the bind is never sent");
+        assert!(node.voice.is_empty());
+
+        client.speak(1);
+        assert_eq!(node.voice_within(300).await, 1, "only audio captured after the bind");
+    }
+
+    #[tokio::test]
+    async fn it_rebinds_periodically_and_voice_continues_meanwhile() {
+        let (mut node, mut client) = start().await;
+        node.bind().await;
+
+        // A rebind left in progress: challenged, answered, never acknowledged.
+        let first = node.request().await;
+        let started = Instant::now();
+        let _ = node.ack_for(first).await;
+
+        client.speak(2);
+        assert_eq!(node.voice_within(300).await, 2, "a rebind in progress does not interrupt voice");
+
+        let _next = node.request().await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "once bound it repeats every rebind interval, not every retry interval"
+        );
+        client.speak(1);
+        assert_eq!(node.voice_within(300).await, 1);
+    }
+
+    #[tokio::test]
+    async fn it_keeps_rebinding_while_muted() {
+        let (mut node, mut client) = start().await;
+        node.bind().await;
+        client.muted.store(true, Ordering::Relaxed);
+        client.speak(3);
+
+        let got = node.collect(400).await;
+        let requests = got.iter().filter(|g| matches!(g, Got::Request(_))).count();
+        assert!(requests >= 2, "muted, it still rebinds: {got:?}");
+        assert!(node.voice.is_empty(), "muted: no voice");
+    }
+
+    #[tokio::test]
+    async fn a_forged_challenge_or_ack_does_not_bind() {
+        let (mut node, mut client) = start().await;
+
+        let _ = node.request().await;
+        node.send(&BindDatagram::Challenge { challenge: [7; 32], tag: [9; 32] }.to_bytes()).await;
+        let got = node.collect(100).await;
+        assert!(!got.iter().any(|g| matches!(g, Got::Response(_))), "a forged challenge is not answered: {got:?}");
+
+        let tag = node.request().await;
+        let _real_ack = node.ack_for(tag).await;
+        node.send(&BindDatagram::Ack { tag: [0; 32] }.to_bytes()).await;
+
+        client.speak(2);
+        let got = node.collect(250).await;
+        assert!(node.voice.is_empty(), "a forged Ack does not bind");
+        let requests = got.iter().filter(|g| matches!(g, Got::Request(_))).count();
+        assert!(requests >= 3, "still retrying at the unbound interval: {got:?}");
+    }
+
+    /// S7: bind datagrams go to the bind state machine, never to the voice
+    /// path, whether valid or not; voice packets still reach it.
+    #[test]
+    fn bind_datagrams_are_never_treated_as_voice() {
+        let (a_id, a, b_id, b, channel) = paired_channels();
+        let key = VoiceBindKey::generate();
+        let mut bind = BindClient::new(key.clone(), channel, b_id);
+        let mut server = BindServer::new(key, channel, b_id);
+        let addr = "127.0.0.1:9".parse().unwrap();
+
+        let challenge = server.on_request(&tag_of(&bind.request()), addr, Instant::now()).unwrap();
+        assert!(matches!(route_datagram(&mut bind, Some(&b), &challenge, b_id), Routed::Bind(ClientStep::Send(_))));
+
+        let mut short = BIND_MAGIC.to_vec();
+        short.push(9);
+        for junk in [BIND_MAGIC.to_vec(), short, BindDatagram::Ack { tag: [0; 32] }.to_bytes(), bind.request()] {
+            assert_eq!(route_datagram(&mut bind, Some(&b), &junk, b_id), Routed::Bind(ClientStep::Ignored));
+            assert_eq!(route_datagram(&mut bind, None, &junk, b_id), Routed::Bind(ClientStep::Ignored));
+        }
+
+        let voice = seal_frame(&a, channel, a_id, 1, b"opus").unwrap();
+        assert_eq!(
+            route_datagram(&mut bind, Some(&b), &voice, b_id),
+            Routed::Voice(Incoming::Frame { sender: a_id, opus: b"opus".to_vec() })
+        );
+    }
+
+    /// S8 at the client: a duplicated voice packet is decrypted once.
+    #[test]
+    fn the_same_voice_packet_opens_only_once() {
+        let (a_id, a, b_id, b, channel) = paired_channels();
+        let packet = seal_frame(&a, channel, a_id, 1, b"opus").unwrap();
+        assert_eq!(open_packet(&b, &packet, b_id), Incoming::Frame { sender: a_id, opus: b"opus".to_vec() });
+        assert_eq!(open_packet(&b, &packet, b_id), Incoming::Dropped("repetido"));
+    }
+
+    /// S8 end to end in the receive task: received twice, played once.
+    #[tokio::test]
+    async fn the_same_voice_packet_received_twice_is_played_once() {
+        let (a_id, a, b_id, b, channel) = paired_channels();
+        let node = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(node.local_addr().unwrap()).await.unwrap();
+        let client_addr = socket.local_addr().unwrap();
+        let (playback, mut speakers) = HeapRb::<f32>::new(10 * FRAME_SAMPLES).split();
+        let (_stop, stop_rx) = mpsc::channel(1);
+        tokio::spawn(run_recv_task(
+            Arc::new(socket),
+            b_id,
+            BindClient::new(VoiceBindKey::generate(), channel, b_id),
+            Arc::new(AtomicBool::new(false)),
+            stop_rx,
+            Some(RecvAudio { playback, e2e: Arc::new(b), deafened: Arc::new(AtomicBool::new(false)) }),
         ));
 
-        let mut buf = [0u8; 1500];
+        let mut encoder = crate::voice::codec::VoiceEncoder::new(200).unwrap();
+        let tone: [f32; FRAME_SAMPLES] = std::array::from_fn(|i| (i as f32 * 0.05).sin() * 0.3);
+        let opus = encoder.encode(&tone).unwrap().to_vec();
+        let packet = seal_frame(&a, channel, a_id, 1, &opus).unwrap();
+        node.send_to(&packet, client_addr).await.unwrap();
+        node.send_to(&packet, client_addr).await.unwrap();
 
-        // Packet 1: the bootstrap silence packet.
-        let (n0, _) = tokio::time::timeout(Duration::from_secs(2), node_socket.recv_from(&mut buf))
-            .await
-            .expect("bootstrap packet must arrive without hanging")
-            .expect("recv_from must succeed");
-        let (h0, _) = unpack(&buf[..n0]).expect("bootstrap packet must unpack");
-        assert!(h0.flags.is_silence());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(speakers.occupied_len(), FRAME_SAMPLES, "exactly one frame reaches the speakers");
+        let mut played = vec![0.0f32; FRAME_SAMPLES];
+        speakers.pop_slice(&mut played);
+    }
 
-        // Packet 2: the keepalive, arriving within (a small multiple of)
-        // the injected short window — never the real 15-25s wall-clock D4
-        // interval.
-        let (n1, _) = tokio::time::timeout(short_window * 10, node_socket.recv_from(&mut buf))
-            .await
-            .expect("a keepalive packet must arrive within the configured silence window")
-            .expect("recv_from must succeed");
-        let (h1, payload1) = unpack(&buf[..n1]).expect("keepalive packet must unpack");
-        assert!(
-            h1.flags.is_silence(),
-            "keepalive packets are silence packets per design.md D4"
-        );
-        assert!(payload1.is_empty());
-        assert!(
-            h1.sequence > h0.sequence,
-            "the keepalive must consume the session's monotonic sequence counter"
-        );
+    /// S7: without an Ack the user gets one warning after the threshold, and
+    /// none once bound.
+    #[test]
+    fn the_missing_bind_warning_fires_once_after_the_threshold() {
+        let t0 = Instant::now();
+        let after = Duration::from_secs(5);
+        let mut warning = BindWarning::new(t0, after);
+        assert!(!warning.due(t0 + Duration::from_millis(4900), false));
+        assert!(warning.due(t0 + after, false));
+        assert!(!warning.due(t0 + Duration::from_secs(6), false), "only once");
 
-        let _ = shutdown_tx.send(()).await;
-        tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("send task must shut down without hanging")
-            .expect("send task must not panic");
+        let mut bound = BindWarning::new(t0, after);
+        assert!(!bound.due(t0 + Duration::from_secs(10), true), "no warning once bound");
+        assert_eq!(BindTiming::default().warn_after, after);
     }
 
     // -----------------------------------------------------------------

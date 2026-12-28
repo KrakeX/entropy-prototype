@@ -3,29 +3,21 @@
 //! (design.md D5). The Tokio-side ring halves are moved into the send/recv
 //! tasks: the send task drains the capture ring (mic → Opus → E2E → UDP) and
 //! the recv task fills the playback ring (UDP → E2E → Opus → mixer).
+//! Both also run the UDP address bind (`entropy_protocol::voice_bind`) with
+//! the key from `JoinedChannel`: no voice leaves before the node's `Ack`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use entropy_protocol::types::{ChannelId, UserId};
+use entropy_protocol::voice_bind::{BindClient, VoiceBindKey};
 use ringbuf::HeapRb;
 use ringbuf::traits::Split;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 use crate::voice::{capture, codec, playback, udp_client};
-
-/// Task 3.1 [Req: NAT Keepalive During Silence]. Pure predicate, injected
-/// `Instant` (no real time passing needed to test it): a keepalive is due
-/// once `now` has advanced at least `interval` past `last_sent_at`.
-/// `saturating_duration_since` makes this defensive against a `now` that
-/// (in a test) is constructed earlier than `last_sent_at` — it returns
-/// `false` rather than panicking, never a false "due".
-pub fn keepalive_due(last_sent_at: Instant, now: Instant, interval: Duration) -> bool {
-    now.saturating_duration_since(last_sent_at) >= interval
-}
 
 /// Task 3.6 [Req: JoinedChannel Dispatch — activates pipeline]. Pure merge
 /// step for the mixer's known-sender set: adds every participant id, never
@@ -79,6 +71,11 @@ pub struct VoiceSession {
     /// this crate (state.rs, this struct's own send/recv task handles).
     pub known_senders: Arc<AsyncMutex<HashSet<UserId>>>,
 
+    /// `true` from the node's first bind `Ack` on (set by the recv task, read
+    /// by the send task). The only state the two tasks share.
+    #[cfg_attr(not(test), allow(dead_code))]
+    bound: Arc<AtomicBool>,
+
     /// `Option` so `stop()` can take them out while `Drop` still exists: a
     /// session dropped without `stop()` aborts whatever is left here.
     send_task: Option<tokio::task::JoinHandle<()>>,
@@ -102,13 +99,17 @@ impl VoiceSession {
     /// S2). On any capture/playback startup failure, tears down everything
     /// already opened before returning `Err` — design.md D5's "partial-start
     /// cleanup" — so a failed `start()` never leaks a running task or
-    /// thread. Not yet wired into a Tauri command — that's
-    /// `join_voice_channel` (Phase 3, S3, task 3.7).
+    /// thread. Called by `join_voice_channel` with the `voice_bind_key` of
+    /// that join's `JoinedChannel`: the tasks bind the UDP address with it
+    /// before any voice leaves. The key is moved into the recv task's
+    /// `BindClient` and never stored or logged here.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         node_ip: &str,
         port_udp: u16,
         channel_id: ChannelId,
         self_id: UserId,
+        bind_key: VoiceBindKey,
         e2e: Arc<std::sync::Mutex<Option<entropy_protocol::e2e::E2eChannel>>>,
         mic_muted: Arc<AtomicBool>,
         deafened: Arc<AtomicBool>,
@@ -152,12 +153,16 @@ impl VoiceSession {
 
         let (send_shutdown_tx, send_shutdown_rx) = mpsc::channel(1);
         let (recv_shutdown_tx, recv_shutdown_rx) = mpsc::channel(1);
+        let bind = BindClient::new(bind_key, channel_id, self_id);
+        let bound = Arc::new(AtomicBool::new(false));
 
         let send_task = tokio::spawn(udp_client::run_send_task(
             Arc::clone(&socket),
             channel_id,
             self_id,
-            udp_client::KEEPALIVE_INTERVAL,
+            bind.request(),
+            Arc::clone(&bound),
+            udp_client::BindTiming::default(),
             send_shutdown_rx,
             Some(udp_client::SendAudio {
                 capture: capture_ring_consumer,
@@ -169,6 +174,8 @@ impl VoiceSession {
         let recv_task = tokio::spawn(udp_client::run_recv_task(
             Arc::clone(&socket),
             self_id,
+            bind,
+            Arc::clone(&bound),
             recv_shutdown_rx,
             Some(udp_client::RecvAudio {
                 playback: playback_ring_producer,
@@ -185,6 +192,7 @@ impl VoiceSession {
             playback_stream_thread: Some(playback_stream_thread),
             stream_stop,
             known_senders: Arc::new(AsyncMutex::new(HashSet::new())),
+            bound,
             send_task: Some(send_task),
             recv_task: Some(recv_task),
             send_shutdown_tx,
@@ -200,23 +208,30 @@ impl VoiceSession {
         port_udp: u16,
         channel_id: ChannelId,
         self_id: UserId,
+        bind_key: VoiceBindKey,
     ) -> anyhow::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect((node_ip, port_udp)).await?;
         let socket = Arc::new(socket);
         let (send_shutdown_tx, send_shutdown_rx) = mpsc::channel(1);
         let (recv_shutdown_tx, recv_shutdown_rx) = mpsc::channel(1);
+        let bind = BindClient::new(bind_key, channel_id, self_id);
+        let bound = Arc::new(AtomicBool::new(false));
         let send_task = tokio::spawn(udp_client::run_send_task(
             Arc::clone(&socket),
             channel_id,
             self_id,
-            udp_client::KEEPALIVE_INTERVAL,
+            bind.request(),
+            Arc::clone(&bound),
+            udp_client::BindTiming::default(),
             send_shutdown_rx,
             None,
         ));
         let recv_task = tokio::spawn(udp_client::run_recv_task(
             Arc::clone(&socket),
             self_id,
+            bind,
+            Arc::clone(&bound),
             recv_shutdown_rx,
             None,
         ));
@@ -228,11 +243,18 @@ impl VoiceSession {
             playback_stream_thread: None,
             stream_stop: Arc::new(AtomicBool::new(false)),
             known_senders: Arc::new(AsyncMutex::new(HashSet::new())),
+            bound,
             send_task: Some(send_task),
             recv_task: Some(recv_task),
             send_shutdown_tx,
             recv_shutdown_tx,
         })
+    }
+
+    /// Test-only: whether the node acknowledged the UDP bind.
+    #[cfg(test)]
+    pub fn is_bound(&self) -> bool {
+        self.bound.load(Ordering::Acquire)
     }
 
     /// Test-only handles to observe teardown after the session is gone.
@@ -326,6 +348,7 @@ impl SessionProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn test_e2e() -> Arc<std::sync::Mutex<Option<entropy_protocol::e2e::E2eChannel>>> {
         Arc::new(std::sync::Mutex::new(None))
@@ -365,7 +388,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(12),
-            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id, test_e2e(), test_flag(), test_flag()),
+            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id, VoiceBindKey::generate(), test_e2e(), test_flag(), test_flag()),
         )
         .await
         .expect("start() must not hang past its own bounded readiness timeouts");
@@ -411,7 +434,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(12),
-            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id, test_e2e(), test_flag(), test_flag()),
+            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id, VoiceBindKey::generate(), test_e2e(), test_flag(), test_flag()),
         )
         .await
         .expect("start() must not hang past its own bounded readiness timeouts");
@@ -462,7 +485,7 @@ mod tests {
         // depend on this outer bound to terminate.
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id, test_e2e(), test_flag(), test_flag()),
+            VoiceSession::start("127.0.0.1", node_port, channel_id, self_id, VoiceBindKey::generate(), test_e2e(), test_flag(), test_flag()),
         )
         .await
         .expect("start() must not hang past its own bounded readiness timeouts");
@@ -506,7 +529,7 @@ mod tests {
         let node_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let node_port = node_socket.local_addr().unwrap().port();
 
-        let session = VoiceSession::start_without_audio("127.0.0.1", node_port, ChannelId::new(), UserId::new())
+        let session = VoiceSession::start_without_audio("127.0.0.1", node_port, ChannelId::new(), UserId::new(), VoiceBindKey::generate())
             .await
             .expect("a session without audio needs no hardware");
         let probe = session.probe();
@@ -530,7 +553,7 @@ mod tests {
     async fn stop_still_tears_down_a_session_without_audio() {
         let node_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let node_port = node_socket.local_addr().unwrap().port();
-        let session = VoiceSession::start_without_audio("127.0.0.1", node_port, ChannelId::new(), UserId::new())
+        let session = VoiceSession::start_without_audio("127.0.0.1", node_port, ChannelId::new(), UserId::new(), VoiceBindKey::generate())
             .await
             .unwrap();
         let probe = session.probe();
@@ -539,52 +562,6 @@ mod tests {
             .expect("stop() must not hang")
             .expect("stop() must succeed");
         assert!(probe.stopped());
-    }
-
-    // -----------------------------------------------------------------
-    // Task 3.1 [Req: NAT Keepalive During Silence]. Pure predicate test,
-    // injected `Instant` — no real time passing, no hardware, no network.
-    // -----------------------------------------------------------------
-
-    /// A `last_sent_at` that precedes the tick by at least `interval` must
-    /// fire (elapsed silence crossed the window — spec's "Keepalive fires
-    /// within the window" scenario, unit-scoped to the predicate itself).
-    #[test]
-    fn keepalive_due_fires_when_interval_has_elapsed() {
-        let last_sent_at = Instant::now();
-        let now = last_sent_at + Duration::from_secs(19);
-        assert!(keepalive_due(last_sent_at, now, Duration::from_secs(18)));
-    }
-
-    /// A recent send suppresses the keepalive — spec's "Active mic traffic
-    /// satisfies the keepalive" scenario: as long as SOMETHING updated
-    /// `last_sent_at` recently (mic frame or otherwise), no separate
-    /// keepalive-only packet is due yet.
-    #[test]
-    fn keepalive_due_suppressed_by_a_recent_send() {
-        let last_sent_at = Instant::now();
-        let now = last_sent_at + Duration::from_secs(5);
-        assert!(!keepalive_due(last_sent_at, now, Duration::from_secs(18)));
-    }
-
-    /// Boundary: exactly `interval` elapsed must already count as due (`>=`,
-    /// not `>`) — proves the predicate does not require overshooting the
-    /// window before firing.
-    #[test]
-    fn keepalive_due_fires_at_the_exact_boundary() {
-        let last_sent_at = Instant::now();
-        let now = last_sent_at + Duration::from_secs(18);
-        assert!(keepalive_due(last_sent_at, now, Duration::from_secs(18)));
-    }
-
-    /// Defensive triangulation: a `now` earlier than `last_sent_at` (should
-    /// never happen with a monotonic clock, but the predicate must not
-    /// panic on it) is never due.
-    #[test]
-    fn keepalive_due_never_panics_on_a_now_before_last_sent_at() {
-        let last_sent_at = Instant::now() + Duration::from_secs(5);
-        let now = Instant::now();
-        assert!(!keepalive_due(last_sent_at, now, Duration::from_secs(18)));
     }
 
     // -----------------------------------------------------------------
