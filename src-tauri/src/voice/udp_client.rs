@@ -646,9 +646,22 @@ mod tests {
             self.send(&ack).await;
         }
 
-        async fn bind(&mut self) {
+        async fn bind(&mut self, client: &Client) {
             let tag = self.request().await;
             self.answer(tag).await;
+            client.is_bound().await;
+        }
+
+        /// Waits up to 5 s for `count` voice packets, then `extra_millis` more to catch
+        /// any that should not be there. Returns how many arrived.
+        async fn voice_expecting(&mut self, count: usize, extra_millis: u64) -> usize {
+            let before = self.voice.len();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.voice.len() - before < count && Instant::now() < deadline {
+                self.next(100).await;
+            }
+            self.collect(extra_millis).await;
+            self.voice.len() - before
         }
 
         /// Voice packets received during `millis`.
@@ -664,6 +677,7 @@ mod tests {
         expected_request: [u8; 32],
         mic: ringbuf::HeapProd<f32>,
         muted: Arc<AtomicBool>,
+        bound: Arc<AtomicBool>,
         peer_id: UserId,
         peer: StdMutex<Option<E2eChannel>>,
         /// Dropping them stops both tasks.
@@ -675,6 +689,18 @@ mod tests {
         fn speak(&mut self, frames: usize) {
             let tone: Vec<f32> = (0..FRAME_SAMPLES * frames).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
             assert_eq!(self.mic.push_slice(&tone), tone.len());
+        }
+
+        /// Waits until the client processed the Ack. Audio captured before that is
+        /// discarded on purpose, so a test that speaks earlier would race with it.
+        async fn is_bound(&self) {
+            for _ in 0..400 {
+                if self.bound.load(Ordering::Acquire) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the client never processed the Ack");
         }
 
         /// Waits until the send task took everything out of the capture ring.
@@ -726,7 +752,7 @@ mod tests {
             send_rx,
             Some(SendAudio { capture, encoder, e2e: Arc::new(a), mic_muted: Arc::clone(&muted) }),
         ));
-        tokio::spawn(run_recv_task(socket, a_id, bind, bound, recv_rx, None));
+        tokio::spawn(run_recv_task(socket, a_id, bind, Arc::clone(&bound), recv_rx, None));
 
         let node = Node { socket: node_socket, server: BindServer::new(key, channel, a_id), client: None, voice: Vec::new() };
         let client = Client {
@@ -734,6 +760,7 @@ mod tests {
             expected_request,
             mic,
             muted,
+            bound,
             peer_id: b_id,
             peer: b,
             _stops: (send_stop, recv_stop),
@@ -762,9 +789,10 @@ mod tests {
         let _lost = node.request().await;
         let retry = node.request().await;
         node.answer(retry).await;
+        client.is_bound().await;
 
         client.speak(1);
-        assert_eq!(node.voice_within(300).await, 1, "bound after answering the retry");
+        assert_eq!(node.voice_expecting(1, 50).await, 1, "bound after answering the retry");
     }
 
     #[tokio::test]
@@ -776,18 +804,19 @@ mod tests {
         let retry = node.request().await;
         assert!(node.voice.is_empty(), "no voice without an Ack");
         node.answer(retry).await;
+        client.is_bound().await;
 
         client.speak(1);
-        assert_eq!(node.voice_within(300).await, 1, "bound after the second Ack");
+        assert_eq!(node.voice_expecting(1, 50).await, 1, "bound after the second Ack");
     }
 
     #[tokio::test]
     async fn after_the_ack_encrypted_voice_flows() {
         let (mut node, mut client) = start().await;
-        node.bind().await;
+        node.bind(&client).await;
 
         client.speak(2);
-        assert_eq!(node.voice_within(300).await, 2);
+        assert_eq!(node.voice_expecting(2, 50).await, 2);
         for packet in &node.voice {
             match open_packet(&client.peer, packet, client.peer_id) {
                 Incoming::Frame { sender, .. } => assert_eq!(sender, client.me),
@@ -802,18 +831,18 @@ mod tests {
         client.speak(5);
         client.drained().await;
 
-        node.bind().await;
+        node.bind(&client).await;
         assert_eq!(node.voice_within(200).await, 0, "audio from before the bind is never sent");
         assert!(node.voice.is_empty());
 
         client.speak(1);
-        assert_eq!(node.voice_within(300).await, 1, "only audio captured after the bind");
+        assert_eq!(node.voice_expecting(1, 50).await, 1, "only audio captured after the bind");
     }
 
     #[tokio::test]
     async fn it_rebinds_periodically_and_voice_continues_meanwhile() {
         let (mut node, mut client) = start().await;
-        node.bind().await;
+        node.bind(&client).await;
 
         // A rebind left in progress: challenged, answered, never acknowledged.
         let first = node.request().await;
@@ -821,7 +850,7 @@ mod tests {
         let _ = node.ack_for(first).await;
 
         client.speak(2);
-        assert_eq!(node.voice_within(300).await, 2, "a rebind in progress does not interrupt voice");
+        assert_eq!(node.voice_expecting(2, 50).await, 2, "a rebind in progress does not interrupt voice");
 
         let _next = node.request().await;
         assert!(
@@ -829,13 +858,13 @@ mod tests {
             "once bound it repeats every rebind interval, not every retry interval"
         );
         client.speak(1);
-        assert_eq!(node.voice_within(300).await, 1);
+        assert_eq!(node.voice_expecting(1, 50).await, 1);
     }
 
     #[tokio::test]
     async fn it_keeps_rebinding_while_muted() {
         let (mut node, mut client) = start().await;
-        node.bind().await;
+        node.bind(&client).await;
         client.muted.store(true, Ordering::Relaxed);
         client.speak(3);
 
@@ -974,9 +1003,9 @@ mod tests {
         let (a_nonce, b_nonce) = (nonce_of(&a, &a_tok), nonce_of(&b, &b_tok));
         a.accept_peer_token(b_id, &b_tok, b_nonce, 1).unwrap();
         b.accept_peer_token(a_id, &a_tok, a_nonce, 1).unwrap();
-        let KeyExchangePayload::SenderKey { wrapped } = a.wrapped_own_key_for(b_id).unwrap() else { panic!() };
+        let KeyExchangePayload::SenderKey { wrapped } = a.wrapped_own_keys_for(b_id).unwrap().remove(0) else { panic!() };
         b.accept_sender_key(a_id, &wrapped).unwrap();
-        let KeyExchangePayload::SenderKey { wrapped } = b.wrapped_own_key_for(a_id).unwrap() else { panic!() };
+        let KeyExchangePayload::SenderKey { wrapped } = b.wrapped_own_keys_for(a_id).unwrap().remove(0) else { panic!() };
         a.accept_sender_key(b_id, &wrapped).unwrap();
         (a_id, StdMutex::new(Some(a)), b_id, StdMutex::new(Some(b)), channel)
     }

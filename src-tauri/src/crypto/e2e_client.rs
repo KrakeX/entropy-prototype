@@ -64,7 +64,7 @@ pub fn on_key_exchange(
             if msg.exchange_type == KeyExchangeType::Offer {
                 out.push(kex(channel_id, peer, KeyExchangeType::Answer, e2e.identity_payload(my_identity_token)));
             }
-            out.push(kex(channel_id, peer, KeyExchangeType::SenderKey, e2e.wrapped_own_key_for(peer)?.encode()));
+            out.push(kex(channel_id, peer, KeyExchangeType::SenderKey, e2e.wrapped_own_key_for_join(peer, nonce)?.encode()));
         }
         KeyExchangePayload::SenderKey { wrapped } => {
             e2e.accept_sender_key(peer, &wrapped)?;
@@ -73,15 +73,18 @@ pub fn on_key_exchange(
     Ok(out)
 }
 
-/// Paso 5: alguien salió del canal. Rota la clave y la reparte a los que quedan.
+/// Paso 5: alguien salió del canal. Rota la clave y la reparte a los que quedan,
+/// envuelta para cada unión conocida de cada uno: si un par se reconectó, no hace
+/// falta adivinar cuál es la vigente (ignora las que ya no son suyas).
 pub fn on_user_left(e2e: &mut E2eChannel, channel_id: ChannelId, peer: UserId) -> Vec<ClientMessage> {
     e2e.remove_peer_and_rotate(peer);
     e2e.peers()
         .into_iter()
-        .filter_map(|p| {
-            e2e.wrapped_own_key_for(p)
-                .ok()
-                .map(|w| kex(channel_id, p, KeyExchangeType::SenderKey, w.encode()))
+        .flat_map(|p| {
+            e2e.wrapped_own_keys_for(p)
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |w| kex(channel_id, p, KeyExchangeType::SenderKey, w.encode()))
         })
         .collect()
 }
@@ -300,5 +303,57 @@ mod tests {
         let from_a = a.e2e.seal(&ha, b"hola").unwrap();
         assert_eq!(b.e2e.open(&ha, &from_a).unwrap(), b"hola", "B hears A");
         assert!(a.e2e.open(&h, &before).is_err(), "B's packet from the previous join does not open again");
+    }
+
+    /// N1: B reconnects while its previous connection was still answering A's
+    /// Offer, and the node relays that old Answer and key after the new Offer.
+    /// Both must hear each other, also after a rotation of either side.
+    #[test]
+    fn a_late_answer_from_the_previous_connection_does_not_silence_the_new_one() {
+        fn hear(from: &mut Peer, to: &mut Peer, channel: ChannelId, seq: u32) {
+            let h = voice_header(from.id, channel, seq);
+            let sealed = from.e2e.seal(&h, b"voz").unwrap();
+            assert_eq!(to.e2e.open(&h, &sealed).unwrap(), b"voz");
+        }
+        // Like the receive loop: a message meant for an older join is refused and logged.
+        fn relay(peers: &mut [&mut Peer], channel: ChannelId, msgs: Vec<(UserId, KeyExchangeMessage)>) {
+            let mut queue: std::collections::VecDeque<_> = msgs.into();
+            while let Some((to, msg)) = queue.pop_front() {
+                let p = peers.iter_mut().find(|p| p.id == to).unwrap();
+                let token = p.token.clone();
+                if let Ok(replies) = on_key_exchange(&mut p.e2e, channel, &token, &msg, 1) {
+                    queue.extend(deliver(p.id, replies));
+                }
+            }
+        }
+
+        let channel = ChannelId::new();
+        let (mut a, mut b1) = (peer(channel), peer(channel));
+        let to_b1 = deliver(a.id, offers_for(&a.e2e, &a.token, &[b1.id])).remove(0).1;
+        let token = b1.token.clone();
+        let late = deliver(b1.id, on_key_exchange(&mut b1.e2e, channel, &token, &to_b1, 1).unwrap());
+
+        let mut b2 = b1.rejoin();
+        let mut msgs = deliver(b2.id, offers_for(&b2.e2e, &b2.token, &[a.id]));
+        msgs.extend(late);
+        relay(&mut [&mut a, &mut b2], channel, msgs);
+        hear(&mut a, &mut b2, channel, 1);
+        hear(&mut b2, &mut a, channel, 1);
+
+        // Somebody else leaves: each side rotates and sends its new key.
+        let rotated = deliver(a.id, on_user_left(&mut a.e2e, channel, UserId::new()));
+        relay(&mut [&mut a, &mut b2], channel, rotated);
+        let rotated = deliver(b2.id, on_user_left(&mut b2.e2e, channel, UserId::new()));
+        relay(&mut [&mut a, &mut b2], channel, rotated);
+        hear(&mut a, &mut b2, channel, 2);
+        hear(&mut b2, &mut a, channel, 2);
+
+        // The same with the late link first in A's list.
+        let mut b3 = b2.rejoin();
+        let offers = deliver(b3.id, offers_for(&b3.e2e, &b3.token, &[a.id]));
+        relay(&mut [&mut a, &mut b3], channel, offers);
+        let rotated = deliver(a.id, on_user_left(&mut a.e2e, channel, UserId::new()));
+        relay(&mut [&mut a, &mut b3], channel, rotated);
+        hear(&mut a, &mut b3, channel, 3);
     }
 }
