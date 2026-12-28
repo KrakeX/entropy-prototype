@@ -114,11 +114,11 @@ pnpm tauri build
 
 ## Versiones y cambios
 
-| Documento | Para qué sirve |
-|---|---|
-| [CHANGELOG.md](CHANGELOG.md) | Qué cambió en cada versión |
+| Documento                            | Para qué sirve                                            |
+| ------------------------------------ | --------------------------------------------------------- |
+| [CHANGELOG.md](CHANGELOG.md)         | Qué cambió en cada versión                                |
 | [COMPATIBILITY.md](COMPATIBILITY.md) | Qué versiones del cliente y del servidor funcionan juntas |
-| [VERSIONING.md](VERSIONING.md) | Cómo se numeran las versiones (`vX.Y.Z`) |
+| [VERSIONING.md](VERSIONING.md)       | Cómo se numeran las versiones (`vX.Y.Z`)                  |
 
 Cada push con funcionalidad debe agregar su entrada en `CHANGELOG.md`.
 

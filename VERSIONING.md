@@ -12,20 +12,20 @@ Los servicios de Entropy viven en otro repositorio y tienen su propia versión.
 
 Aplica a cualquier rama, también a las que siguen en desarrollo. Un push de funcionalidad sin su entrada está incompleto y no se integra a `master`.
 
-| El push contiene | ¿Entrada en el changelog? | ¿Revisar la matriz? |
-|---|---|---|
-| Funcionalidad nueva o cambio de comportamiento | Sí | Sí |
-| Corrección de un error o de seguridad | Sí | Si afecta la comunicación entre proyectos |
-| Cambio de contrato (ver abajo) | Sí, marcado **Incompatible** si corresponde | Siempre, en los dos repositorios |
-| Solo documentación, formato, tests o refactor sin efecto visible | Opcional | No |
+| El push contiene                                                 | ¿Entrada en el changelog?                   | ¿Revisar la matriz?                       |
+| ---------------------------------------------------------------- | ------------------------------------------- | ----------------------------------------- |
+| Funcionalidad nueva o cambio de comportamiento                   | Sí                                          | Sí                                        |
+| Corrección de un error o de seguridad                            | Sí                                          | Si afecta la comunicación entre proyectos |
+| Cambio de contrato (ver abajo)                                   | Sí, marcado **Incompatible** si corresponde | Siempre, en los dos repositorios          |
+| Solo documentación, formato, tests o refactor sin efecto visible | Opcional                                    | No                                        |
 
 ## Qué número sube
 
-| Parte | Sube cuando | Ejemplos |
-|---|---|---|
+| Parte         | Sube cuando                                                                               | Ejemplos                                                                             |
+| ------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | **X — major** | Hay un cambio incompatible: algo que funcionaba con la versión anterior deja de funcionar | Dejar de funcionar con una versión del servidor que antes servía; quitar una función |
-| **Y — minor** | Se agrega funcionalidad y lo anterior sigue funcionando | Una pantalla o un control nuevo; aceptar una versión más del servidor |
-| **Z — patch** | Se corrige un error sin cambiar el contrato ni agregar funcionalidad | Corregir un botón; evitar una caída; ajustar un texto |
+| **Y — minor** | Se agrega funcionalidad y lo anterior sigue funcionando                                   | Una pantalla o un control nuevo; aceptar una versión más del servidor                |
+| **Z — patch** | Se corrige un error sin cambiar el contrato ni agregar funcionalidad                      | Corregir un botón; evitar una caída; ajustar un texto                                |
 
 Al subir un número, los de su derecha vuelven a cero: `v1.4.2` → `v1.5.0` → `v2.0.0`. Si un cambio entra en varias categorías, manda la mayor.
 
