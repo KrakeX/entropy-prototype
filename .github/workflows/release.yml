@@ -72,7 +72,8 @@ jobs:
     env:
       # A tag without a suffix (v1.0.0) is a production version and must be signed.
       PRODUCTION: ${{ !contains(github.ref_name, '-') }}
-      # These logs are public: compiler warnings would print private server code.
+      # These logs are public. Hiding warnings here, and using the short message
+      # format in cargo, keeps private server code out of them.
       RUSTFLAGS: --cap-lints=allow
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -143,13 +144,13 @@ jobs:
       - name: Test the Rust side
         if: runner.os == 'macOS'
         working-directory: entropy-desktop-app/src-tauri
-        run: cargo test --locked --lib
+        run: cargo test --locked --lib --message-format short
 
       - name: Build (macOS, ad hoc signature)
         if: runner.os == 'macOS' && env.PRODUCTION != 'true'
         env:
           APPLE_SIGNING_IDENTITY: "-"
-        run: pnpm exec tauri build ${{ matrix.args }} -- --locked
+        run: pnpm exec tauri build ${{ matrix.args }} -- --locked --message-format short
 
       - name: Build (macOS, signed and notarized)
         if: runner.os == 'macOS' && env.PRODUCTION == 'true'
@@ -160,16 +161,19 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: pnpm exec tauri build ${{ matrix.args }} -- --locked
+        run: pnpm exec tauri build ${{ matrix.args }} -- --locked --message-format short
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
-        run: pnpm exec tauri build ${{ matrix.args }} -- --locked
+        run: pnpm exec tauri build ${{ matrix.args }} -- --locked --message-format short
 
       - name: Verify the app (macOS)
         if: runner.os == 'macOS'
         run: |
-          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/Entropy.app
+          # Check the app inside the disk image, which is what people download.
+          mount="$RUNNER_TEMP/dmg"
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" ${{ matrix.installer }}
+          app="$mount/Entropy.app"
           codesign --verify --deep --strict "$app"
           lipo "$app/Contents/MacOS/entropy-client" -verify_arch arm64 x86_64
           plutil -extract NSMicrophoneUsageDescription raw "$app/Contents/Info.plist"

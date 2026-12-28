@@ -31,3 +31,4 @@ Branch `ci/release-pipeline`, based on `origin/master`. Rules for versions: `VER
 - L6: the safety policy blocked a command that named GitHub secrets. The user authorized writing the files and running the key script.
 - L7: evidence on an Apple Silicon Mac: the old bundle opens a blank window and the new one loads; ad hoc signature valid, entitlements and microphone text present, DMG created, 73 Rust tests and 18 release check cases pass. Not run: Windows build, universal build, workflow on GitHub, microphone prompt.
 - L8: GitHub configured: environment `release` (tags `v*`), ruleset "Release tags", read-only deploy key, `SERVER_DEPLOY_KEY`.
+- L9: native review approved with four non-blocking findings. Fixed: verify the app inside the disk image; short cargo messages, so build errors do not print private code. Left: confirm the JIT entitlements on a signed build; no automated test for the key script.
