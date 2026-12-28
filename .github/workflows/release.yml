@@ -1,0 +1,228 @@
+name: release
+
+# A `v*` tag builds the installers and publishes them on GitHub Releases.
+# Process, secrets and signing: RELEASING.md
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require a commit from master
+        run: |
+          git merge-base --is-ancestor HEAD origin/master ||
+            { echo "::error::The tag must point to a commit on master."; exit 1; }
+
+      - name: Check versions and changelog
+        run: scripts/check-release.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.4.0
+        with:
+          version: 10.34.10
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes.md
+          if-no-files-found: error
+
+  build:
+    needs: validate
+    # Only `v*` tags can use this environment and its secrets.
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            args: --target universal-apple-darwin --bundles app,dmg
+            installer: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          - os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            args: --target x86_64-pc-windows-msvc --bundles nsis
+            installer: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: entropy-desktop-app
+    env:
+      # A tag without a suffix (v1.0.0) is a production version and must be signed.
+      PRODUCTION: ${{ !contains(github.ref_name, '-') }}
+      # These logs are public. Hiding warnings here, and using the short message
+      # format in cargo, keeps private server code out of them.
+      RUSTFLAGS: --cap-lints=allow
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: entropy-desktop-app
+          persist-credentials: false
+
+      - name: Require signing for production (macOS)
+        if: runner.os == 'macOS' && env.PRODUCTION == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=0
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [ -n "${!name}" ] || { echo "::error::Missing secret $name. See RELEASING.md"; missing=1; }
+          done
+          exit "$missing"
+
+      - name: Require signing for production (Windows)
+        if: runner.os == 'Windows' && env.PRODUCTION == 'true'
+        run: |
+          jq -e '.bundle.windows.signCommand // .bundle.windows.certificateThumbprint' \
+            src-tauri/tauri.conf.json > /dev/null ||
+            { echo "::error::Windows signing is not configured. See RELEASING.md"; exit 1; }
+
+      - name: Read the server commit
+        id: server
+        run: |
+          ref="$(tr -d '[:space:]' < .server-ref)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "::error::.server-ref must hold a full commit SHA."; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      # Only this step receives the key, and it removes it when it ends.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: KrakeX/entropy-architecture
+          ref: ${{ steps.server.outputs.ref }}
+          ssh-key: ${{ secrets.SERVER_DEPLOY_KEY }}
+          path: entropy-server-nodes
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.4.0
+        with:
+          version: 10.34.10
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+
+      # No Rust cache: pull requests can read caches, and it would hold private code.
+      - name: Install Rust
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          for target in $TARGETS; do rustup target add "$target"; done
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Test the Rust side
+        if: runner.os == 'macOS'
+        working-directory: entropy-desktop-app/src-tauri
+        run: cargo test --locked --lib --message-format short
+
+      - name: Build (macOS, ad hoc signature)
+        if: runner.os == 'macOS' && env.PRODUCTION != 'true'
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+        run: pnpm exec tauri build ${{ matrix.args }} -- --locked --message-format short
+
+      - name: Build (macOS, signed and notarized)
+        if: runner.os == 'macOS' && env.PRODUCTION == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm exec tauri build ${{ matrix.args }} -- --locked --message-format short
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: pnpm exec tauri build ${{ matrix.args }} -- --locked --message-format short
+
+      - name: Verify the app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          # Check the app inside the disk image, which is what people download.
+          mount="$RUNNER_TEMP/dmg"
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" ${{ matrix.installer }}
+          app="$mount/Entropy.app"
+          codesign --verify --deep --strict "$app"
+          lipo "$app/Contents/MacOS/entropy-client" -verify_arch arm64 x86_64
+          plutil -extract NSMicrophoneUsageDescription raw "$app/Contents/Info.plist"
+          if [ "$PRODUCTION" = true ]; then
+            spctl --assess --type execute --verbose "$app"
+            xcrun stapler validate "$app"
+          fi
+
+      - name: Verify the signature (Windows)
+        if: runner.os == 'Windows' && env.PRODUCTION == 'true'
+        shell: pwsh
+        run: |
+          $status = (Get-AuthenticodeSignature (Get-Item '${{ matrix.installer }}')).Status
+          if ($status -ne 'Valid') { throw "The installer signature is $status." }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installer-${{ runner.os }}
+          path: entropy-desktop-app/${{ matrix.installer }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: installer-*
+          path: installers
+          merge-multiple: true
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: notes
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd installers && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            printf '\n> Versión de prueba, sin certificados: macOS y Windows muestran un aviso al abrirla.\n' >> notes.md
+            mode=(--prerelease --latest=false)
+          else
+            mode=(--draft)
+          fi
+          gh release create "$GITHUB_REF_NAME" installers/* \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md "${mode[@]}"

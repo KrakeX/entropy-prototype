@@ -1,6 +1,6 @@
 [package]
 name = "entropy-client"
-version = "0.1.0"
+version = "0.2.1-beta.1"
 description = "Entropy — Secure Communication Client"
 authors = ["Pablo Durán Celis <duran.pablo.c@gmail.com>"]
 edition = "2021"

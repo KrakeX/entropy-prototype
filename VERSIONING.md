@@ -42,7 +42,7 @@ Para el cliente, el contrato es lo que necesita del servidor para funcionar:
 - la API HTTP del BFF (cuentas y lista de servidores);
 - los mensajes de señalización, el formato de los paquetes de voz y el cifrado, que toma del crate `entropy-protocol`.
 
-El cliente compila contra `entropy-protocol` por ruta relativa. **La versión del servidor que esté en la carpeta hermana al compilar define con qué servidor funciona el resultado.**
+El cliente compila contra `entropy-protocol` por ruta relativa. **La versión del servidor que esté en la carpeta hermana al compilar define con qué servidor funciona el resultado.** Los instaladores publicados usan el commit guardado en `.server-ref`.
 
 La versión del protocolo (`PROTOCOL_VERSION` en `entropy-protocol`) es **otro número**: describe el contrato, no el producto. Una versión nueva del producto puede mantener el mismo protocolo. Un cambio incompatible del protocolo siempre obliga a un cambio incompatible de versión en los dos proyectos.
 
@@ -75,10 +75,10 @@ El control no cubre los push directos a `master`: ahí la regla depende de quien
 2. Pasar las entradas a una sección `[vX.Y.Z] - AAAA-MM-DD`.
 3. Actualizar el número, sin la `v`, en `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` y `src-tauri/tauri.conf.json`.
 4. Completar la fila de la versión en `COMPATIBILITY.md` con lo que se probó.
-5. Integrar a `master` y crear el tag anotado sobre ese commit: `git tag -a vX.Y.Z -m "vX.Y.Z"`.
+5. Integrar a `master` y crear el tag anotado sobre ese commit: `git tag -a vX.Y.Z -m "vX.Y.Z"`. Al subirlo se generan los instaladores: ver [RELEASING.md](RELEASING.md).
 
 Una versión publicada no se modifica: si algo falla, se publica otro patch.
 
 ## Estado inicial
 
-Las versiones anteriores a este documento se asignaron de forma retroactiva a partir del historial. No tienen tag, y los archivos del proyecto todavía declaran `0.1.0` (`0.0.0` en `package.json`). El primer número que debe coincidir en todos lados es el de la próxima versión que se publique.
+Las versiones anteriores a este documento se asignaron de forma retroactiva a partir del historial. No tienen tag. El primer número que coincide en todos los archivos es `0.2.1-beta.1`, la versión de prueba de los instaladores.

@@ -6,10 +6,20 @@ Registro de los cambios de este proyecto. Sigue el formato de [Keep a Changelog]
 
 ## [Sin publicar]
 
+## [v0.2.1-beta.1] - 2026-12-28
+
+Versión de prueba de los instaladores. Tiene las mismas funciones y la misma compatibilidad que la v0.2.0.
+
 ### Agregado
 
 - Lineamientos de versionamiento, matriz de compatibilidad y este changelog.
 - Control automático en cada pull request: falla si hay funcionalidad nueva sin su entrada en el changelog.
+- Instaladores para Windows y macOS en GitHub Releases, generados al subir un tag.
+
+### Corregido
+
+- La aplicación empaquetada incluye sus iconos y carga la interfaz desde su propia ruta, no la de GitHub Pages.
+- En macOS, la aplicación empaquetada puede pedir permiso para usar el micrófono.
 
 ## [v1.0.0] - En validación
 

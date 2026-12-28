@@ -82,6 +82,8 @@ pnpm build
 pnpm tauri build
 ```
 
+Los instaladores de cada versión están en [GitHub Releases](https://github.com/KrakeX/entropy-prototype/releases). Cómo se publican: [RELEASING.md](RELEASING.md).
+
 ---
 
 ## Pantallas implementadas
