@@ -29,11 +29,11 @@ Aplica a cualquier rama, también a las que siguen en desarrollo. Un push de fun
 
 Al subir un número, los de su derecha vuelven a cero: `v1.4.2` → `v1.5.0` → `v2.0.0`. Si un cambio entra en varias categorías, manda la mayor.
 
-### Mientras la versión sea `v0.Y.Z`
+### Versiones anteriores a `v1.0.0`
 
-El proyecto está en desarrollo inicial. En esta etapa un cambio incompatible sube **Y**, no X, y su entrada lleva la marca **Incompatible**. Por eso, antes de `v1.0.0`, dos versiones con distinto `Y` solo son compatibles si la matriz lo dice.
+Las versiones `v0.Y.Z` son la etapa de desarrollo inicial. En ellas un cambio incompatible subía **Y**, con la marca **Incompatible**, así que dos versiones con distinto `Y` solo son compatibles si la matriz lo dice.
 
-`v1.0.0` queda reservada para la primera versión estable en producción. Desde ahí se aplica la tabla anterior sin excepciones.
+`v1.0.0` es la primera versión estable, con el protocolo 1.0. **Desde ella se aplica la tabla anterior sin excepciones:** todo cambio incompatible sube el major. Queda publicada cuando termina su validación y se crea el tag.
 
 ## Qué es el contrato
 
@@ -54,6 +54,16 @@ La versión del protocolo (`PROTOCOL_VERSION` en `entropy-protocol`) es **otro n
 2. Usar la categoría que corresponda: `Agregado`, `Cambiado`, `Corregido`, `Eliminado` o `Seguridad`.
 3. Escribir qué cambia para quien usa o despliega el proyecto, no cómo se implementó.
 4. Si cambia el contrato, marcar **Incompatible** cuando corresponda y actualizar `COMPATIBILITY.md` en los dos repositorios.
+
+### Control automático
+
+En cada pull request, el workflow `changelog` falla si hay cambios de funcionalidad y `CHANGELOG.md` no tiene líneas nuevas.
+
+- No cuentan como funcionalidad: archivos `.md`, `docs/`, `openspec/`, `odd/`, `.github/`, archivos de prueba separados y configuración del editor o de las herramientas de trabajo.
+- Si el cambio toca código pero no lo que hace (formato, tests dentro del mismo archivo, refactor), agregar la etiqueta **`sin-changelog`** al pull request.
+- Para comprobarlo antes de subir: `scripts/check-changelog.sh origin/master`.
+
+El control no cubre los push directos a `master`: ahí la regla depende de quien sube.
 
 ### Al publicar una versión
 

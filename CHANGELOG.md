@@ -9,10 +9,11 @@ Registro de los cambios de este proyecto. Sigue el formato de [Keep a Changelog]
 ### Agregado
 
 - Lineamientos de versionamiento, matriz de compatibilidad y este changelog.
+- Control automático en cada pull request: falla si hay funcionalidad nueva sin su entrada en el changelog.
 
-## [v0.5.0] - En validación
+## [v1.0.0] - En validación
 
-Rama `feat/voice-hardening`. Requiere el servidor v0.5.0.
+Rama `feat/voice-hardening`. Requiere el servidor v1.0.0.
 
 ### Agregado
 
@@ -22,7 +23,7 @@ Rama `feat/voice-hardening`. Requiere el servidor v0.5.0.
 
 ### Cambiado
 
-- **Incompatible:** usa la versión 1.0 del protocolo. No funciona con servidores anteriores a v0.5.0.
+- **Incompatible:** usa la versión 1.0 del protocolo. No funciona con servidores anteriores a v1.0.0.
 - El indicador de conexión muestra el estado real.
 - Iniciar sesión de nuevo cierra la conexión y la voz anteriores.
 
@@ -88,4 +89,4 @@ Entrar a voz requiere la rama `feat/voice-mvp-e2e` del servidor, integrada despu
 
 ---
 
-Las versiones v0.1.0 a v0.5.0 se asignaron de forma retroactiva y todavía no tienen tag. La fecha es la del último cambio de código de cada una; las que no están publicadas pueden cambiar.
+Las versiones v0.1.0 a v1.0.0 se asignaron de forma retroactiva y todavía no tienen tag. La fecha es la del último cambio de código de cada una; las que no están publicadas pueden cambiar.
